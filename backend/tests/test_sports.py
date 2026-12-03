@@ -255,11 +255,13 @@ class FakeSportsDB:
     def get_sports_item(self, item_id):
         return self.items.get(item_id)
 
-    def add_sports_item(self, sports_card_id, quantity, ownership_grade, notes=None, manual_value=None, manual_source_url=None):
+    def add_sports_item(self, sports_card_id, quantity, ownership_grade, notes=None, manual_value=None,
+                        manual_source_url=None, variant=None, variant_confirmed=False):
         item = {
             "id": f"si-{next(self.ids)}", "sports_card_id": sports_card_id, "quantity": quantity,
             "ownership_grade": ownership_grade, "notes": notes, "manual_value": manual_value,
             "manual_source_url": manual_source_url, "created_at": "2026-11-28T00:00:00+00:00",
+            "variant": variant, "variant_confirmed": variant_confirmed,
         }
         self.items[item["id"]] = item
         return item
@@ -456,6 +458,19 @@ class SportsApiTests(unittest.TestCase):
             response = self.client.get("/api/sports/search?name=Bo%20Jackson")
         self.assertEqual(response.status_code, 503)
 
+    def test_choosing_a_version_confirms_it_and_books_a_correction(self):
+        item = self.client.post("/api/sports/items", json={"card": BO_REF}).json()["item"]
+        response = self.client.patch(f"/api/sports/items/{item['id']}", json={"variant": "Desert Shield"})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual((self.fake.items[item["id"]]["variant"], self.fake.items[item["id"]]["variant_confirmed"]), ("Desert Shield", True))
+        self.assertEqual(self.fake.history[-1]["kind"], "edit")
+
+        response = self.client.patch(f"/api/sports/items/{item['id']}", json={"variant": None})
+        self.assertEqual((self.fake.items[item["id"]]["variant"], self.fake.items[item["id"]]["variant_confirmed"]), (None, True))
+        self.assertEqual(
+            self.client.patch(f"/api/sports/items/{item['id']}", json={"variant": "Gold"}).status_code, 422
+        )
+
     def test_sports_writes_refresh_the_dashboard_but_price_checks_dont(self):
         with mock.patch.object(main.cache, "invalidate") as invalidate:
             self.client.post("/api/sports/prices", json={"cardsight_ids": [BO]})
@@ -592,7 +607,7 @@ class VariantTests(unittest.TestCase):
     GRIFFEY = {"id": "c2", "name": "Ken Griffey, Jr.", "number": "790", "year": "1991",
                "release_name": "Topps", "set_name": "Base Set"}
 
-    def test_variations_are_left_out_of_raw_values_unless_you_own_them(self):
+    def test_each_version_gets_its_own_raw_and_graded_prices(self):
         # Real titles from a Card API search for 1991 Topps Griffey #790.
         records = [
             card_api_sale(12.0, 25, "1991 Topps - Ken Griffey Jr #790"),
@@ -606,21 +621,29 @@ class VariantTests(unittest.TestCase):
             card_api_sale(20.5, 9, "1991 O-Pee-Chee - Ken Griffey Jr #790 TAG 9"),
             card_api_sale(30.0, 9, "1991 Topps Ken Griffey Jr #790 Gold Parallel /50"),
             card_api_sale(9.0, 9, "1991 Topps Ken Griffey Jr #790 TAG 9"),
+            card_api_sale(4.0, 9, "1991 Topps Ken Griffey Jr #790 Mini"),
         ]
-        grades = cardapi.summarize(records, self.GRIFFEY)["grades"]
-        self.assertEqual((grades["RAW"]["value"], grades["RAW"]["sales"]), (11.99, 3))
-        self.assertEqual(grades["TAG_9"]["sales"], 2)
-        # Graded values keep every sale, variations included, as a guide.
-        self.assertEqual(grades["PSA_9"]["value"], 25.0)
-        self.assertEqual(grades["PSA_10"]["value"], 1501.0)
-        self.assertEqual(grades["PSA_7"]["value"], 466.33)
+        summary = cardapi.summarize(records, self.GRIFFEY)
+        base, variants = summary["grades"], summary["variants"]
+        self.assertEqual((base["RAW"]["value"], base["RAW"]["sales"]), (11.99, 3))
+        self.assertEqual(base["PSA_9"]["value"], 25.0)
+        self.assertEqual(base["TAG_9"]["sales"], 1)
+        self.assertNotIn("PSA_10", base)
+        self.assertNotIn("PSA_7", base)
 
-        # Raw Desert Shield sales count when it's the card you own.
-        desert_shield = {**self.GRIFFEY, "set_name": "Desert Shield"}
-        raw = cardapi.summarize(records, desert_shield)["grades"]["RAW"]
-        self.assertEqual(raw["sales"], 5)
+        self.assertEqual(variants["Desert Shield"]["grades"]["RAW"]["value"], 520.25)
+        self.assertEqual(variants["Desert Shield"]["grades"]["PSA_7"]["value"], 466.33)
+        self.assertEqual(variants["Tiffany"]["grades"]["PSA_10"]["value"], 1501.0)
+        self.assertEqual(variants["O-Pee-Chee"]["grades"]["TAG_9"]["value"], 20.5)
+        self.assertEqual(variants["Parallel"]["grades"]["RAW"]["value"], 30.0)
+        # A mini isn't a version of this card at all.
+        self.assertNotIn(4.0, [g["value"] for v in variants.values() for g in v["grades"].values()])
 
-    def test_cardsight_parallels_are_left_out_of_raw_values_only(self):
+        # A Tiffany sale is the base card when your card's set is Tiffany.
+        tiffany = cardapi.summarize(records, {**self.GRIFFEY, "release_name": "Topps Tiffany"})
+        self.assertEqual(tiffany["grades"]["PSA_10"]["value"], 1501.0)
+
+    def test_cardsight_versions_from_titles_and_parallel_tags(self):
         raw = [sale(2.0, day) for day in range(1, 4)] + [
             sale(500.0, 5, title="1991 Topps Desert Shield Bo Jackson #224"),
             {**sale(40.0, 6), "parallel_id": "p1", "parallel_name": "Members Only"},
@@ -628,7 +651,10 @@ class VariantTests(unittest.TestCase):
         psa9 = [sale(20.0, 7), sale(300.0, 8, title="1991 Topps Desert Shield Bo Jackson #224 PSA 9")]
         summary = cardsight.summarize(pricing_data(raw=raw, psa9=psa9))
         self.assertEqual((summary["grades"]["RAW"]["value"], summary["grades"]["RAW"]["sales"]), (2.0, 3))
-        self.assertEqual(summary["grades"]["PSA_9"]["sales"], 2)
+        self.assertEqual(summary["grades"]["PSA_9"]["value"], 20.0)
+        self.assertEqual(summary["variants"]["Desert Shield"]["grades"]["RAW"]["value"], 500.0)
+        self.assertEqual(summary["variants"]["Desert Shield"]["grades"]["PSA_9"]["value"], 300.0)
+        self.assertEqual(summary["variants"]["Parallel"]["grades"]["RAW"]["value"], 40.0)
 
 
 class CardApiTests(unittest.TestCase):
@@ -678,6 +704,33 @@ class CardApiTests(unittest.TestCase):
         merged = sports._grades(card)
         self.assertEqual((merged["RAW"]["value"], merged["RAW"]["source"]), (6.5, "cardapi"))
         self.assertEqual((merged["PSA_9"]["value"], merged["PSA_9"]["source"]), (10.5, "cardsight"))
+
+
+class VersionChoiceTests(unittest.TestCase):
+    def test_versions_are_offered_until_you_say_which_you_have(self):
+        card = {
+            "id": "card-1", "cardsight_id": BO, "name": "Ken Griffey, Jr.", "number": "790",
+            "year": "1991", "release_name": "Topps", "set_name": "Base Set", "attributes": [],
+            "prices": {
+                "grades": {"RAW": {"value": 0.5, "sales": 20, "used": 10}},
+                "variants": {"Desert Shield": {"grades": {
+                    "RAW": {"value": 520.0, "sales": 3, "used": 3},
+                    "PSA_9": {"value": 1800.0, "sales": 1, "used": 1},
+                }}},
+            },
+        }
+        item = {"id": "i1", "sports_card_id": "card-1", "quantity": 1, "ownership_grade": "RAW", "manual_value": None}
+        row = sports.build_collection([item], {"card-1": card}, 30)["items"][0]
+        self.assertTrue(row["needs_version"])
+        self.assertEqual([option["label"] for option in row["versions"]], ["Base card", "Desert Shield"])
+        self.assertEqual(row["versions"][1]["grades"]["PSA_9"]["value"], 1800.0)
+        self.assertEqual(row["value_each"], 0.5)
+
+        mine = {**item, "variant": "Desert Shield", "variant_confirmed": True}
+        result = sports.build_collection([mine], {"card-1": card}, 30)
+        self.assertFalse(result["items"][0]["needs_version"])
+        self.assertEqual(result["items"][0]["value_each"], 520.0)
+        self.assertEqual(result["summary"]["needs_version"], 0)
 
 
 class SportsInPortfolioTests(unittest.TestCase):

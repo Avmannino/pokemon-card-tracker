@@ -43,20 +43,50 @@ class RefreshCooldown(Exception):
 THIN_SALES = 3
 
 
-def _cardsight_grades(card: dict[str, Any]) -> dict[str, Any]:
-    return ((card.get("prices") or {}).get("grades")) or {}
+def _source_grades(summary: dict[str, Any] | None, version: str | None) -> dict[str, Any]:
+    """One source's prices per grade for the base card (version None) or a
+    version found in the sale titles (e.g. "Desert Shield")."""
+    summary = summary or {}
+    if version is None:
+        return summary.get("grades") or {}
+    return ((summary.get("variants") or {}).get(version) or {}).get("grades") or {}
 
 
-def _sales_grades(card: dict[str, Any]) -> dict[str, Any]:
-    return ((card.get("sales_prices") or {}).get("grades")) or {}
+def _cardsight_grades(card: dict[str, Any], version: str | None = None) -> dict[str, Any]:
+    return _source_grades(card.get("prices"), version)
 
 
-def _grades(card: dict[str, Any]) -> dict[str, Any]:
-    """Each grade's value from whichever source has more sales behind it -
-    CardSight (past year) or The Card API (past 30 days) - marked with
-    "source". CardSight wins ties."""
-    cardsight_grades = _cardsight_grades(card)
-    sales_grades = _sales_grades(card)
+def _sales_grades(card: dict[str, Any], version: str | None = None) -> dict[str, Any]:
+    return _source_grades(card.get("sales_prices"), version)
+
+
+def versions_found(card: dict[str, Any]) -> list[str]:
+    """The versions other than the base card that sales were found for,
+    in cardsight.VERSIONS order."""
+    found = set(((card.get("prices") or {}).get("variants") or {})) | set(
+        ((card.get("sales_prices") or {}).get("variants") or {})
+    )
+    return [label for label in cardsight.VERSION_LABELS if label in found]
+
+
+def version_options(card: dict[str, Any]) -> list[dict[str, Any]]:
+    """The base card and each version found, each with its own prices -
+    what "Which version do you have?" offers. Empty when only the base
+    card has sales."""
+    found = versions_found(card)
+    if not found:
+        return []
+    return [{"version": None, "label": "Base card", "grades": _grades(card)}] + [
+        {"version": label, "label": label, "grades": _grades(card, label)} for label in found
+    ]
+
+
+def _grades(card: dict[str, Any], version: str | None = None) -> dict[str, Any]:
+    """Each grade's value for the base card or a version, from whichever
+    source has more sales behind it - CardSight (past year) or The Card API
+    (past 30 days) - marked with "source". CardSight wins ties."""
+    cardsight_grades = _cardsight_grades(card, version)
+    sales_grades = _sales_grades(card, version)
     merged = {}
     for key in set(cardsight_grades) | set(sales_grades):
         first = cardsight_grades.get(key)
@@ -70,12 +100,12 @@ def _grades(card: dict[str, Any]) -> dict[str, Any]:
 
 def owned_value(item: dict[str, Any], card: dict[str, Any]) -> tuple[float | None, str | None]:
     """Value of one copy and where it comes from: your own value when you
-    set one, otherwise the median of recent sales of the grade you own
-    ("cardsight" or "cardapi")."""
+    set one, otherwise the median of recent sales of the version and grade
+    you own ("cardsight" or "cardapi")."""
     if item.get("manual_value") is not None:
         return float(item["manual_value"]), "manual"
 
-    grade = _grades(card).get(item["ownership_grade"])
+    grade = _grades(card, item.get("variant")).get(item["ownership_grade"])
     if grade and grade.get("value") is not None:
         return float(grade["value"]), grade["source"]
     return None, None
@@ -102,16 +132,25 @@ def _grade_part(grade: dict[str, Any] | None) -> dict[str, Any]:
     }
 
 
-def needs_sales_lookup(card: dict[str, Any], grades_owned: set[str]) -> bool:
+def needs_sales_lookup(card: dict[str, Any], owned: set[tuple[str | None, str]]) -> bool:
     """Look the card up on The Card API: it was added by hand, or CardSight
-    has fewer than THIN_SALES sales for a grade you own."""
+    has fewer than THIN_SALES sales for a (version, grade) you own."""
     if is_manual_card(card):
         return True
-    cardsight_grades = _cardsight_grades(card)
     return any(
-        (cardsight_grades.get(grade) or {}).get("sales", 0) < THIN_SALES
-        for grade in grades_owned
+        (_cardsight_grades(card, version).get(grade) or {}).get("sales", 0) < THIN_SALES
+        for version, grade in owned
     )
+
+
+def owned_versions(items: list[dict[str, Any]]) -> dict[str, set[tuple[str | None, str]]]:
+    """(version, grade) pairs you own, by sports card id."""
+    owned: dict[str, set[tuple[str | None, str]]] = {}
+    for item in items:
+        owned.setdefault(item["sports_card_id"], set()).add(
+            (item.get("variant"), item["ownership_grade"])
+        )
+    return owned
 
 
 async def update_sales_prices(cards: list[dict[str, Any]]) -> tuple[dict[str, dict[str, Any]], str | None]:
@@ -164,10 +203,11 @@ def grading_outlook(
     raw_override: float | None = None,
     item: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """A raw card's grading outlook from its cached prices, scored exactly
-    like the Pokemon cards (grading.evaluate). `raw_override` stands in for
-    a raw value CardSight doesn't have (e.g. one you entered)."""
-    grades = _grades(card)
+    """A raw card's grading outlook from its cached prices for the version
+    you own, scored exactly like the Pokemon cards (grading.evaluate).
+    `raw_override` stands in for a raw value CardSight doesn't have (e.g.
+    one you entered)."""
+    grades = _grades(card, (item or {}).get("variant"))
     raw = _grade_part(grades.get("RAW"))
     if raw["value"] is None and raw_override is not None:
         raw = {**raw, "value": raw_override, "summary": "Your own value."}
@@ -220,13 +260,21 @@ def build_collection(
         quantity = int(item.get("quantity") or 1)
         value_each, source = owned_value(item, card)
         is_raw = item["ownership_grade"] == "RAW"
+        options = version_options(card)
 
         rows.append(
             {
                 **item,
                 "quantity": quantity,
                 "card": card_view(card),
-                "prices": _grades(card),
+                # The version you own: None is the base card.
+                "variant": item.get("variant"),
+                "variant_confirmed": bool(item.get("variant_confirmed")),
+                "versions": options,
+                # Sales of other versions were found and you haven't said
+                # which one you have.
+                "needs_version": bool(options) and not item.get("variant_confirmed"),
+                "prices": _grades(card, item.get("variant")),
                 "priced_at": card.get("priced_at") or card.get("sales_priced_at"),
                 "last_sale_date": (card.get("prices") or {}).get("last_sale_date"),
                 "value_each": value_each,
@@ -254,6 +302,7 @@ def build_collection(
             "total_value": round(sum(valued), 2),
             "missing_values": sum(1 for row in rows if row["value_total"] is None),
             "unpriced": sum(1 for row in rows if not row["priced_at"]),
+            "needs_version": sum(1 for row in rows if row["needs_version"]),
         },
     }
 
@@ -411,9 +460,7 @@ async def refresh_prices(reason: str = "manual", now: datetime | None = None) ->
 
         # The Card API for cards CardSight can't value, least recently
         # looked up first (the day's allowance may run out).
-        grades_owned: dict[str, set[str]] = {}
-        for item in items:
-            grades_owned.setdefault(item["sports_card_id"], set()).add(item["ownership_grade"])
+        grades_owned = owned_versions(items)
         lookups = sorted(
             (
                 card for card_id, card in after.items()

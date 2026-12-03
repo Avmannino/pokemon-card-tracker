@@ -19,7 +19,7 @@ from typing import Any
 import httpx
 
 from ..config import settings
-from .cardsight import SIGNED_TITLE, is_variant_sale
+from .cardsight import OTHER, SIGNED_TITLE, version_of
 
 
 BASE_URL = "https://www.thecardapi.com/api/v1/market"
@@ -157,42 +157,52 @@ def _grade_key(record: dict[str, Any]) -> str:
     return f"{grader}_{grade}"
 
 
+def _grade_summary(sales: list[dict[str, Any]]) -> dict[str, Any]:
+    sales = sorted(sales, key=lambda record: record.get("sold_at") or record.get("sale_date") or "", reverse=True)
+    recent = sales[:RECENT_SALES]
+    return {
+        "value": round(statistics.median(record["price"] for record in recent), 2),
+        "sales": len(sales),
+        "used": len(recent),
+        "last_sale": sales[0].get("sold_at") or sales[0].get("sale_date"),
+    }
+
+
 def summarize(records: list[dict[str, Any]], card: dict[str, Any], now: datetime | None = None) -> dict[str, Any]:
-    """The card's value per grade from its matching confirmed sales. Only
-    these figures are kept - never the sales."""
+    """The card's value per grade from its matching confirmed sales, for the
+    base card ("grades") and each version named in the sale titles
+    ("variants", e.g. Desert Shield) - cardsight.version_of. Only these
+    figures are kept, never the sales."""
     own = " ".join(
         str(card.get(key)) for key in ("name", "release_name", "set_name") if card.get(key)
     )
-    by_grade: dict[str, list[dict[str, Any]]] = {}
+    # (version, grade) -> sales; version None is the base card.
+    buckets: dict[tuple[str | None, str], list[dict[str, Any]]] = {}
     for record in records:
         price = record.get("price")
         if not record.get("price_confirmed") or not isinstance(price, (int, float)) or price <= 0:
             continue
         if not _matches(record, card):
             continue
-        key = _grade_key(record)
-        # Raw values are the version you own (e.g. not a Desert Shield);
-        # graded values keep every sale, as a general guide.
-        if key == "RAW" and is_variant_sale(record.get("title"), own):
+        version = version_of(record.get("title"), own)
+        if version == OTHER:
             continue
-        by_grade.setdefault(key, []).append(record)
+        buckets.setdefault((version, _grade_key(record)), []).append(record)
 
-    grades = {}
-    for key, sales in by_grade.items():
-        sales.sort(key=lambda record: record.get("sold_at") or record.get("sale_date") or "", reverse=True)
-        recent = sales[:RECENT_SALES]
-        grades[key] = {
-            "value": round(statistics.median(record["price"] for record in recent), 2),
-            "sales": len(sales),
-            "used": len(recent),
-            "last_sale": sales[0].get("sold_at") or sales[0].get("sale_date"),
-        }
+    grades: dict[str, Any] = {}
+    variants: dict[str, Any] = {}
+    for (version, grade), sales in buckets.items():
+        if version is None:
+            grades[grade] = _grade_summary(sales)
+        else:
+            variants.setdefault(version, {"grades": {}})["grades"][grade] = _grade_summary(sales)
 
     return {
         "source": "cardapi",
         "period": PERIOD,
         "query": query_for(card),
         "grades": grades,
+        "variants": variants,
         "priced_at": (now or datetime.now(timezone.utc)).isoformat(),
     }
 

@@ -61,6 +61,16 @@ def _age_seconds(iso: str | None) -> float | None:
         return None
 
 
+VERSIONS_MIGRATION = (
+    "Run supabase/migrations/2026-12-03_sports_versions.sql in Supabase first, then try again."
+)
+
+
+def _versions_missing(exc: Exception) -> bool:
+    text = str(exc)
+    return "variant" in text and ("column" in text or "PGRST204" in text or "schema cache" in text)
+
+
 def _status() -> dict[str, Any]:
     return {
         "configured": cardsight.configured(),
@@ -158,6 +168,9 @@ async def sports_prices(
             "photo_url": summary.get("photo_url"),
             "last_sale_date": summary.get("last_sale_date"),
             "grading": sports.grading_outlook(card, cost),
+            # The base card and each version found in the sale titles, each
+            # with its own prices (empty when only the base card sold).
+            "versions": sports.version_options(card),
         }
 
     return {"prices": prices, "usage": cardsight.usage(), "grading_cost": round(cost, 2)}
@@ -183,6 +196,7 @@ async def add_sports_item(request: SportsAddRequest) -> dict[str, Any]:
             item for item in db.get_sports_items()
             if item["sports_card_id"] == card["id"]
             and item["ownership_grade"] == request.ownership_grade
+            and item.get("variant") == request.variant
         ),
         None,
     )
@@ -192,18 +206,25 @@ async def add_sports_item(request: SportsAddRequest) -> dict[str, Any]:
         )
         merged = True
     else:
-        item = db.add_sports_item(
-            sports_card_id=card["id"],
-            quantity=request.quantity,
-            ownership_grade=request.ownership_grade,
-            notes=request.notes,
-            manual_value=request.manual_value,
-            manual_source_url=(request.manual_source_url or "").strip() or None,
-        )
+        try:
+            item = db.add_sports_item(
+                sports_card_id=card["id"],
+                quantity=request.quantity,
+                ownership_grade=request.ownership_grade,
+                notes=request.notes,
+                manual_value=request.manual_value,
+                manual_source_url=(request.manual_source_url or "").strip() or None,
+                variant=request.variant,
+                variant_confirmed=request.variant_confirmed,
+            )
+        except Exception as exc:
+            if _versions_missing(exc):
+                raise HTTPException(status_code=503, detail=VERSIONS_MIGRATION) from exc
+            raise
         merged = False
 
     # Too few CardSight sales for the grade you own: recent sales by title.
-    if sports.needs_sales_lookup(card, {request.ownership_grade}):
+    if sports.needs_sales_lookup(card, {(request.variant, request.ownership_grade)}):
         await sports.update_sales_prices([card])
 
     sports.record_value("add")
@@ -262,6 +283,10 @@ async def update_sports_item(item_id: str, request: SportsItemUpdate) -> dict[st
             value = _clean(value)
         fields[field] = value
 
+    # Saying which version you have answers "Which version?".
+    if "variant" in fields:
+        fields["variant_confirmed"] = True
+
     if "manual_value" in fields and fields["manual_value"] is None:
         fields["manual_source_url"] = None
 
@@ -289,7 +314,13 @@ async def update_sports_item(item_id: str, request: SportsItemUpdate) -> dict[st
         # Corrected details mean a different title search.
         await sports.update_sales_prices([{**card, **card_details}])
     if fields:
-        item = db.update_sports_item(item_id, fields)
+        try:
+            item = db.update_sports_item(item_id, fields)
+        except Exception as exc:
+            if _versions_missing(exc):
+                raise HTTPException(status_code=503, detail=VERSIONS_MIGRATION) from exc
+            raise
+    # A different version is a different value: booked as a correction.
     sports.record_value("quantity" if set(fields) == {"quantity"} else "edit")
     return {"item": item}
 

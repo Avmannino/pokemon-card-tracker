@@ -59,40 +59,61 @@ SIGNED_TITLE = re.compile(
     re.IGNORECASE,
 )
 
-# Variations and parallels of a card, which sell for far more (or less)
-# than the base card: e.g. 1991 Topps Desert Shield and Tiffany, O-Pee-Chee
-# printings, errors, numbered and gold parallels, proofs, minis. A raw sale
-# is left out when its title names one - unless your card's own name or set
-# does (you own the Tiffany, or the error). Graded values keep every sale:
-# they're a general guide to what graded copies bring. Shared with cardapi.
-VARIANT_PATTERNS = [
-    re.compile(pattern, re.IGNORECASE)
-    for pattern in (
-        r"desert\s*shield",
-        r"\btiffany\b",
-        r"o[\s-]?pee[\s-]?chee|\bopc\b",
-        r"\berrors?\b",
-        r"\bvariations?\b|\bvariants?\b|\bvar\b",
-        r"wrong\s*back|blank\s*back|no\s*name|\bnnof\b",
-        r"\b(?:un)?corrected\b|\bmis-?prints?\b|\bmis-?cut\b",
-        r"\bparallels?\b|\brefractors?\b|\bprizm\b",
-        r"\bgold\b|\bsilver\b|\bplatinum\b|\bfoil\b|\brainbow\b|\bholo\b",
-        r"members\s*only|first\s*day\s*issue|electric\s*diamond|museum\s*collection",
-        r"(?:press|artist'?s?|printer'?s?)\s*proofs?|\bproofs?\b",
-        r"\bsamples?\b|\bpromos?\b|\bprototypes?\b|test\s*issue",
-        r"printing\s*plate|\b1/1\b|serial(?:ly)?\s*numbered|#['’]?d\b|numbered\s+to\b|(?:^|\s)/\d{1,4}\b",
-        r"\bminis?\b|\bjumbo\b|\boversized?\b|\bmicro\b|\bstickers?\b|\bbox\s*bottoms?\b",
-        r"\bbuy-?backs?\b|\bstamped\b|\bglossy\b|\bchrome\b|\bheritage\b|\barchives\b",
-        r"\bcanadian\b|\buncut\b",
-    )
+# Versions of a card, read from each sale's title (e.g. "1991 Topps Desert
+# Shield Ken Griffey Jr. #790"). The base card and each version get their
+# own raw and graded prices, and you say which one you own. A title only
+# counts as a version your card isn't - so a sale naming "Tiffany" is the
+# base card when your card's own set is "Topps Tiffany". Shared with
+# cardapi.
+VERSIONS = [
+    ("Desert Shield", r"desert\s*shield"),
+    ("Tiffany", r"\btiffany\b"),
+    ("O-Pee-Chee", r"o[\s-]?pee[\s-]?chee|\bopc\b"),
+    (
+        "Error / variation",
+        r"\berrors?\b|\bvariations?\b|\bvariants?\b|\bvar\b|wrong\s*back|blank\s*back|"
+        r"no\s*name|\bnnof\b|\b(?:un)?corrected\b|\bmis-?prints?\b|\bmis-?cut\b",
+    ),
+    (
+        "Parallel",
+        r"\bparallels?\b|\brefractors?\b|\bprizm\b|\bgold\b|\bsilver\b|\bplatinum\b|"
+        r"\bfoil\b|\brainbow\b|\bholo\b|members\s*only|first\s*day\s*issue|"
+        r"electric\s*diamond|museum\s*collection|printing\s*plate|\b1/1\b|"
+        r"serial(?:ly)?\s*numbered|#['’]?d\b|numbered\s+to\b|(?:^|\s)/\d{1,4}\b",
+    ),
 ]
+VERSION_PATTERNS = [(label, re.compile(pattern, re.IGNORECASE)) for label, pattern in VERSIONS]
+VERSION_LABELS = [label for label, _ in VERSIONS]
+
+# Not a version anyone collects as this card - proofs, minis, other
+# products sharing the number - so never counted at all.
+OTHER_PRODUCT = re.compile(
+    r"(?:press|artist'?s?|printer'?s?)\s*proofs?|\bproofs?\b|\bsamples?\b|\bpromos?\b|"
+    r"\bprototypes?\b|test\s*issue|\bminis?\b|\bjumbo\b|\boversized?\b|\bmicro\b|"
+    r"\bstickers?\b|\bbox\s*bottoms?\b|\bbuy-?backs?\b|\bstamped\b|\bglossy\b|"
+    r"\bchrome\b|\bheritage\b|\barchives\b|\bcanadian\b|\buncut\b",
+    re.IGNORECASE,
+)
+OTHER = "other"
+
+
+def version_of(title: str | None, own: str = "", parallel: str | None = None) -> str | None:
+    """Which version a sale is: None for the base card, a VERSIONS label, or
+    OTHER (never counted). `own` is your card's name and set; `parallel` is
+    CardSight's own parallel tag, if it gave one."""
+    title = title or ""
+    for label, pattern in VERSION_PATTERNS:
+        if pattern.search(title) and not pattern.search(own):
+            return label
+    if OTHER_PRODUCT.search(title) and not OTHER_PRODUCT.search(own):
+        return OTHER
+    if parallel:
+        return "Parallel"
+    return None
 
 
 def is_variant_sale(title: str | None, own: str = "") -> bool:
-    """The sale is a variation or parallel your card isn't. `own` is your
-    card's name and set."""
-    title = title or ""
-    return any(pattern.search(title) and not pattern.search(own) for pattern in VARIANT_PATTERNS)
+    return version_of(title, own) is not None
 
 
 # "Ken Griffey Jr." is "Ken Griffey, Jr." in the catalog, so a search that
@@ -307,42 +328,22 @@ def grade_key(company: str | None, grade_value: Any) -> str:
     return f"{(company or '').strip().upper()}_{value}"
 
 
-def _is_variant(record: dict[str, Any], own: str) -> bool:
-    """A parallel or variation: CardSight's own parallel tag, or the title
-    (see is_variant_sale)."""
-    return bool(
-        record.get("parallel_id")
-        or record.get("parallel_name")
-        or is_variant_sale(record.get("title"), own)
-    )
-
-
-def _sales(
-    records: list[dict[str, Any]] | None,
-    own: str = "",
-    base_only: bool = False,
-) -> list[dict[str, Any]]:
-    """Single sales of this card: not lots or signed copies, and with
-    `base_only` (raw values) not a parallel or variation either."""
-    sales = [
+def _single_sales(records: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    """Sales of one copy at its own price: not lots or signed copies."""
+    return [
         record for record in records or []
         if isinstance(record.get("price"), (int, float))
         and record["price"] > 0
         and not LOT_TITLE.search(record.get("title") or "")
         and not SIGNED_TITLE.search(record.get("title") or "")
-        and not (base_only and _is_variant(record, own))
     ]
-    sales.sort(key=lambda record: record.get("date") or "", reverse=True)
-    return sales
 
 
-def _grade_summary(
-    records: list[dict[str, Any]] | None, own: str = "", base_only: bool = False
-) -> dict[str, Any] | None:
-    sales = _sales(records, own, base_only)
+def _grade_summary(sales: list[dict[str, Any]]) -> dict[str, Any] | None:
     if not sales:
         return None
 
+    sales = sorted(sales, key=lambda record: record.get("date") or "", reverse=True)
     recent = sales[:RECENT_SALES]
     return {
         "value": round(statistics.median(record["price"] for record in recent), 2),
@@ -358,29 +359,45 @@ def _grade_summary(
 
 def summarize(data: dict[str, Any], now: datetime | None = None) -> dict[str, Any]:
     """One card's pricing response (POST /v1/pricing/ results[].data) as the
-    app caches it: each grade's value (median of its recent auction sales),
-    a photo from a raw sale, and the card details to refresh."""
-    raw_records = (data.get("raw") or {}).get("records") or []
-    grades: dict[str, Any] = {}
-
+    app caches it: each grade's value (median of its recent auction sales)
+    for the base card, and the same for each version found in the sale
+    titles ("variants"), a photo from a raw base sale, and the card details
+    to refresh."""
     card = data.get("card") or {}
     card_set = card.get("set") or {}
     own = " ".join(
         str(part) for part in (card.get("name"), card_set.get("release"), card_set.get("name")) if part
     )
 
-    raw = _grade_summary(raw_records, own, base_only=True)
-    if raw:
-        grades["RAW"] = raw
+    # (version, grade) -> sales; version None is the base card.
+    buckets: dict[tuple[str | None, str], list[dict[str, Any]]] = {}
 
+    def add(records, grade):
+        for record in _single_sales(records):
+            version = version_of(record.get("title"), own, record.get("parallel_name") or record.get("parallel_id"))
+            if version != OTHER:
+                buckets.setdefault((version, grade), []).append(record)
+
+    add((data.get("raw") or {}).get("records"), "RAW")
     for company in data.get("graded") or []:
         for grade in company.get("grades") or []:
-            summary = _grade_summary(grade.get("records"), own)
-            if summary:
-                grades[grade_key(company.get("company_name"), grade.get("grade_value"))] = summary
+            add(grade.get("records"), grade_key(company.get("company_name"), grade.get("grade_value")))
+
+    grades: dict[str, Any] = {}
+    variants: dict[str, Any] = {}
+    for (version, grade), sales in buckets.items():
+        summary = _grade_summary(sales)
+        if version is None:
+            grades[grade] = summary
+        else:
+            variants.setdefault(version, {"grades": {}})["grades"][grade] = summary
 
     photo = next(
-        (record.get("image_url") for record in _sales(raw_records, own, base_only=True) if record.get("image_url")),
+        (
+            record.get("image_url")
+            for record in sorted(buckets.get((None, "RAW"), []), key=lambda r: r.get("date") or "", reverse=True)
+            if record.get("image_url")
+        ),
         None,
     )
 
@@ -393,6 +410,7 @@ def summarize(data: dict[str, Any], now: datetime | None = None) -> dict[str, An
             "set_name": card_set.get("name"),
         },
         "grades": grades,
+        "variants": variants,
         "photo_url": photo,
         "last_sale_date": (data.get("meta") or {}).get("last_sale_date"),
         "period": PRICING_PERIOD,

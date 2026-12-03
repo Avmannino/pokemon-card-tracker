@@ -4443,3 +4443,68 @@ button.portfolio-card {
 .sports-not-found button:hover {
   background: #4274e4;
 }
+
+/* Sports "Which version do you have?" */
+.sports-versions {
+  margin-bottom: 16px;
+}
+
+.sports-version-prices {
+  display: flex;
+
+  flex-wrap: wrap;
+
+  gap: 2px 12px;
+
+  margin-top: 4px;
+}
+
+.sports-version-prices strong {
+  color: #f0f4ff;
+}
+
+.sports-version-ask {
+  display: flex;
+
+  flex-direction: column;
+
+  gap: 4px;
+
+  margin-bottom: 8px;
+}
+
+.sports-version-ask > strong {
+  color: #f0f4ff;
+}
+
+.sports-version-ask > span {
+  margin-bottom: 6px;
+
+  color: #8b96aa;
+
+  font-size: 0.8rem;
+}
+
+.sports-version-pill {
+  width: fit-content;
+
+  padding: 1px 7px;
+
+  border-radius: 999px;
+
+  background: rgba(214, 150, 54, 0.2);
+
+  color: #f0b45a !important;
+
+  font-size: 0.66rem !important;
+
+  font-weight: 700;
+}
+
+.sports-confirm-all {
+  white-space: nowrap;
+}
+
+.gallery-card .variant-confirm-button {
+  margin-top: 6px;
+}

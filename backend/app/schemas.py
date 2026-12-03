@@ -60,6 +60,9 @@ class VariantChangeRequest(BaseModel):
 
 
 SportsGrade = Literal["RAW", "PSA_7", "PSA_8", "PSA_9", "PSA_10"]
+# The version of a sports card you own (cardsight.VERSIONS); None is the
+# base card.
+SportsVersion = Literal["Desert Shield", "Tiffany", "O-Pee-Chee", "Error / variation", "Parallel"]
 CARDSIGHT_ID = r"^[0-9a-fA-F-]{36}$"
 
 
@@ -78,6 +81,10 @@ class SportsAddRequest(BaseModel):
     card: SportsCardRef
     quantity: int = Field(default=1, ge=1, le=999)
     ownership_grade: SportsGrade = "RAW"
+    # Which version you said you have (None: the base card), and whether
+    # you were asked.
+    variant: SportsVersion | None = None
+    variant_confirmed: bool = False
     notes: str | None = Field(default=None, max_length=2000)
     manual_value: float | None = Field(default=None, ge=0)
     manual_source_url: str | None = Field(default=None, max_length=500)
@@ -118,6 +125,8 @@ class SportsItemUpdate(BaseModel):
     manual_source_url: str | None = Field(default=None, max_length=500)
     notes: str | None = Field(default=None, max_length=2000)
     card: SportsCardDetails | None = None
+    # The version you have (None: the base card); sending it confirms it.
+    variant: SportsVersion | None = None
 
 
 class SportsPricesRequest(BaseModel):

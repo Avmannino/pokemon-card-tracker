@@ -218,3 +218,9 @@ alter table public.sports_value_history enable row level security;
 alter table public.sports_cards
     add column if not exists sales_prices jsonb,
     add column if not exists sales_priced_at timestamptz;
+
+-- Which version of each sports card you have (also in
+-- supabase/migrations/2026-12-03_sports_versions.sql).
+alter table public.sports_items
+    add column if not exists variant text,
+    add column if not exists variant_confirmed boolean not null default false;

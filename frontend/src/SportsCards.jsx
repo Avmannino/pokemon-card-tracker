@@ -270,6 +270,57 @@ function emptyManual(search = emptySearch()) {
   };
 }
 
+// How to tell each version apart, shown with "Which version do you have?".
+const VERSION_HINTS = {
+  null: "The regular card from packs.",
+  "Desert Shield": "Gold-foil Operation Desert Shield logo on the front (1991 Topps, sent to troops).",
+  Tiffany: "Glossy white card stock, sold only in factory sets.",
+  "O-Pee-Chee": "Canadian printing with O-Pee-Chee on the card.",
+  "Error / variation": "A known error, its corrected version, or another printed variation.",
+  Parallel: "A gold, foil, numbered or members-only version.",
+};
+
+function versionLabel(version) {
+  return version || "Base card";
+}
+
+// "Which version do you have?": the base card and each version found in
+// the sale titles, each with its own raw and graded prices.
+function VersionChoices({ options, value, onChange, name }) {
+  return (
+    <div className="variant-options sports-versions">
+      {options.map((option) => {
+        const key = option.version ?? "";
+        return (
+          <label
+            key={key}
+            className={`variant-option ${(value ?? "") === key ? "selected" : ""}`}
+          >
+            <input
+              type="radio"
+              name={name}
+              checked={(value ?? "") === key}
+              onChange={() => onChange(option.version)}
+            />
+            <span className="variant-option-copy">
+              <strong>{option.label}</strong>
+              <span>{VERSION_HINTS[option.version ?? null]}</span>
+              <span className="sports-version-prices">
+                {["RAW", "PSA_8", "PSA_9", "PSA_10"].map((grade) => (
+                  <span key={grade}>
+                    {gradeLabel(grade)} <strong>{money(option.grades?.[grade]?.value)}</strong>
+                    {option.grades?.[grade] ? ` (${salesText(option.grades[grade])})` : ""}
+                  </span>
+                ))}
+              </span>
+            </span>
+          </label>
+        );
+      })}
+    </div>
+  );
+}
+
 function emptySearch() {
   return { name: "", year: "", number: "", set: "", pasted: "" };
 }
@@ -302,6 +353,8 @@ function manualPreview(form) {
 function emptyAdd(card = null) {
   return {
     card,
+    // The version you have (null: the base card).
+    variant: null,
     ownership_grade: "RAW",
     quantity: 1,
     manual_value: "",
@@ -340,6 +393,10 @@ export default function SportsCards({ onChange }) {
   const [modalError, setModalError] = useState("");
 
   const [detailsItem, setDetailsItem] = useState(null);
+  // "Which version do you have?" for one card; `queue` moves on to the next
+  // card still to answer after saving.
+  const [versionAsk, setVersionAsk] = useState(null);
+  const [savingVersion, setSavingVersion] = useState(false);
   const [editForm, setEditForm] = useState(null);
   // Add Card's "add it by hand" form, when open.
   const [manualForm, setManualForm] = useState(null);
@@ -620,6 +677,9 @@ export default function SportsCards({ onChange }) {
         notes: addForm.notes.trim() || null,
         manual_value: addForm.manual_value === "" ? null : Number(addForm.manual_value),
         manual_source_url: addForm.manual_source_url.trim() || null,
+        // You were asked when versions were found.
+        variant: addForm.variant,
+        variant_confirmed: Boolean(selectedVersions?.length),
       });
       setMessage(
         response.merged
@@ -635,6 +695,41 @@ export default function SportsCards({ onChange }) {
       setModalError(err.message);
     } finally {
       setAdding(false);
+    }
+  }
+
+  function askVersion(item, queue = false) {
+    setModalError("");
+    setVersionAsk({ item, choice: item.variant ?? null, queue });
+  }
+
+  function nextToConfirm(items, afterId = null) {
+    return items.find((item) => item.needs_version && item.id !== afterId) || null;
+  }
+
+  async function saveVersion(event) {
+    event.preventDefault();
+    const { item, choice, queue } = versionAsk;
+    setSavingVersion(true);
+    setModalError("");
+    try {
+      await updateSportsCard(item.id, { variant: choice });
+      const fresh = await getSportsCollection();
+      setData(fresh);
+      onChange?.();
+      const next = queue ? nextToConfirm(fresh.items || [], item.id) : null;
+      if (next) {
+        setVersionAsk({ item: next, choice: next.variant ?? null, queue: true });
+      } else {
+        setVersionAsk(null);
+        setMessage(
+          queue ? "All versions confirmed." : `${cardName(item.card)}: ${versionLabel(choice)}.`
+        );
+      }
+    } catch (err) {
+      setModalError(err.message);
+    } finally {
+      setSavingVersion(false);
     }
   }
 
@@ -732,6 +827,11 @@ export default function SportsCards({ onChange }) {
 
   const selected = addForm.card;
   const selectedPrices = selected ? resultPrices[selected.cardsight_id] : null;
+  const selectedVersions = selectedPrices?.versions || [];
+  const selectedGrades =
+    selectedVersions.find((option) => (option.version ?? null) === addForm.variant)?.grades ||
+    selectedPrices?.grades;
+  const toConfirm = data?.summary?.needs_version || 0;
   const lastRefresh = data?.last_refresh?.finished_at;
 
   return (
@@ -818,6 +918,20 @@ export default function SportsCards({ onChange }) {
               </div>
             )}
 
+            {toConfirm > 0 && (
+              <button
+                type="button"
+                className="variant-confirm-button sports-confirm-all"
+                onClick={() => {
+                  const next = nextToConfirm(items);
+                  if (next) askVersion(next, true);
+                }}
+                title="Sales of more than one version were found for these cards"
+              >
+                Confirm versions ({toConfirm})
+              </button>
+            )}
+
             <div className="range-tabs" role="group" aria-label="Sports view">
               {["table", "gallery"].map((key) => (
                 <button
@@ -892,8 +1006,18 @@ export default function SportsCards({ onChange }) {
                   <span className="gallery-value">{money(item.value_total)}</span>
                   <span className="gallery-grade">
                     {cardLine(item.card)} · {gradeLabel(item.ownership_grade)}
+                    {item.variant ? ` · ${item.variant}` : ""}
                     {item.quantity > 1 ? ` · Qty ${item.quantity}` : ""}
                   </span>
+                  {item.needs_version && (
+                    <button
+                      type="button"
+                      className="variant-confirm-button"
+                      onClick={() => askVersion(item)}
+                    >
+                      Which version?
+                    </button>
+                  )}
                   {item.grading?.available && <GradingPill grading={item.grading} />}
                 </article>
               ))}
@@ -922,9 +1046,29 @@ export default function SportsCards({ onChange }) {
                           <div>
                             <strong>{cardName(item.card)}</strong>
                             <span>{cardLine(item.card)}</span>
-                            {item.card.league && (
-                              <span className="sports-league">{leagueName(item.card.league)}</span>
-                            )}
+                            <span className="table-variant-row">
+                              {item.card.league && (
+                                <span className="sports-league">{leagueName(item.card.league)}</span>
+                              )}
+                              {item.variant && <span className="sports-version-pill">{item.variant}</span>}
+                              {item.needs_version ? (
+                                <button
+                                  type="button"
+                                  className="variant-confirm-button"
+                                  onClick={() => askVersion(item)}
+                                >
+                                  Which version?
+                                </button>
+                              ) : item.versions?.length > 0 ? (
+                                <button
+                                  type="button"
+                                  className="text-button variant-change-link"
+                                  onClick={() => askVersion(item)}
+                                >
+                                  Change version
+                                </button>
+                              ) : null}
+                            </span>
                           </div>
                         </div>
                       </td>
@@ -1395,7 +1539,7 @@ export default function SportsCards({ onChange }) {
                       />
                     )}
                     <div className="sports-check-body">
-                      <GradeTable grades={selectedPrices.grades} owned={addForm.ownership_grade} />
+                      <GradeTable grades={selectedGrades} owned={addForm.ownership_grade} />
                       <div className="sports-check-grading">
                         <GradingPill grading={selectedPrices.grading} />
                         {selectedPrices.grading?.available && (
@@ -1414,6 +1558,19 @@ export default function SportsCards({ onChange }) {
                         .
                       </small>
                     </div>
+                  </div>
+                )}
+
+                {selectedVersions.length > 0 && (
+                  <div className="sports-version-ask">
+                    <strong>Which version do you have?</strong>
+                    <span>Sales of more than one version of this card were found, each priced separately.</span>
+                    <VersionChoices
+                      name="add-version"
+                      options={selectedVersions}
+                      value={addForm.variant}
+                      onChange={(variant) => setAddForm((current) => ({ ...current, variant }))}
+                    />
                   </div>
                 )}
 
@@ -1650,6 +1807,47 @@ export default function SportsCards({ onChange }) {
         </div>
       )}
 
+      {versionAsk && (
+        <div className="modal-backdrop">
+          <form className="modal wide-modal" onSubmit={saveVersion}>
+            <div className="modal-heading">
+              <div>
+                <p className="eyebrow">
+                  WHICH VERSION DO YOU HAVE?
+                  {versionAsk.queue && toConfirm > 0 ? ` · ${toConfirm} LEFT` : ""}
+                </p>
+                <h2>{cardName(versionAsk.item.card)}</h2>
+                <span>
+                  {cardLine(versionAsk.item.card)} · Sales of these versions were found in the
+                  listing titles, each priced separately.
+                </span>
+              </div>
+              <button type="button" className="close-button" aria-label="Close" onClick={() => setVersionAsk(null)}>
+                ×
+              </button>
+            </div>
+
+            {modalError && <div className="status error">{modalError}</div>}
+
+            <VersionChoices
+              name="owned-version"
+              options={versionAsk.item.versions || []}
+              value={versionAsk.choice}
+              onChange={(choice) => setVersionAsk((current) => ({ ...current, choice }))}
+            />
+
+            <div className="modal-actions">
+              <button type="button" className="secondary-button" onClick={() => setVersionAsk(null)}>
+                {versionAsk.queue ? "Stop" : "Cancel"}
+              </button>
+              <button type="submit" disabled={savingVersion}>
+                {savingVersion ? "Saving…" : versionAsk.queue ? "Save & next" : "Save"}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
       {detailsItem && (
         <div
           className="modal-backdrop"
@@ -1664,6 +1862,7 @@ export default function SportsCards({ onChange }) {
                 <h2>{cardName(detailsItem.card)}</h2>
                 <span>
                   {cardLine(detailsItem.card)} · You own {gradeLabel(detailsItem.ownership_grade)}
+                  {detailsItem.variant ? ` (${detailsItem.variant})` : ""}
                   {detailsItem.quantity > 1 ? ` × ${detailsItem.quantity}` : ""}
                 </span>
               </div>

@@ -574,19 +574,23 @@ def add_sports_item(
     notes: str | None = None,
     manual_value: float | None = None,
     manual_source_url: str | None = None,
+    variant: str | None = None,
+    variant_confirmed: bool = False,
 ) -> dict[str, Any]:
-    response = _sports(
-        lambda: _client().table("sports_items").insert(
-            {
-                "sports_card_id": sports_card_id,
-                "quantity": quantity,
-                "ownership_grade": ownership_grade,
-                "notes": notes,
-                "manual_value": manual_value,
-                "manual_source_url": manual_source_url,
-            }
-        ).execute()
-    )
+    payload = {
+        "sports_card_id": sports_card_id,
+        "quantity": quantity,
+        "ownership_grade": ownership_grade,
+        "notes": notes,
+        "manual_value": manual_value,
+        "manual_source_url": manual_source_url,
+    }
+    # Only sent when set, so adding cards works before
+    # supabase/migrations/2026-12-03_sports_versions.sql is run.
+    if variant is not None or variant_confirmed:
+        payload["variant"] = variant
+        payload["variant_confirmed"] = variant_confirmed
+    response = _sports(lambda: _client().table("sports_items").insert(payload).execute())
     return response.data[0]
 
 
