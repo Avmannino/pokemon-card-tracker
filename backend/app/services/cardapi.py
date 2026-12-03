@@ -117,8 +117,7 @@ def is_signed(record: dict[str, Any]) -> bool:
 def _matches(record: dict[str, Any], card: dict[str, Any]) -> bool:
     """The sale is this card: the player and number are in it, the year is
     within one (sets dated by season, e.g. "1990-91"), and it isn't a lot,
-    a reprint or a signed copy. (Variations are checked in summarize: they're
-    left out of raw values only.)"""
+    a reprint or a signed copy. (Versions are sorted out in summarize.)"""
     title = record.get("title") or ""
     if not title or EXCLUDED_TITLE.search(title) or is_signed(record):
         return False
@@ -140,6 +139,12 @@ def _matches(record: dict[str, Any], card: dict[str, Any]) -> bool:
     recorded_year = str(record.get("year") or "")[:4]
     if year.isdigit() and recorded_year.isdigit() and abs(int(year) - int(recorded_year)) > 1:
         return False
+    # No year recorded: the title's years, when it has any ("2018-2019
+    # Panini Prizm Green ... #184" isn't a 1991 Topps Gary Green #184).
+    if year.isdigit() and not recorded_year.isdigit():
+        title_years = [int(found) for found in re.findall(r"\b(?:19|20)\d{2}\b", title)]
+        if title_years and all(abs(int(year) - found) > 1 for found in title_years):
+            return False
 
     return True
 

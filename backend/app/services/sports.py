@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from .. import db
-from . import cardapi, cardsight, grading, state_store
+from . import cardapi, cardsight, grading, sports_versions, state_store
 
 
 logger = logging.getLogger("sports")
@@ -61,24 +61,34 @@ def _sales_grades(card: dict[str, Any], version: str | None = None) -> dict[str,
 
 
 def versions_found(card: dict[str, Any]) -> list[str]:
-    """The versions other than the base card that sales were found for,
-    in cardsight.VERSIONS order."""
+    """The versions other than the base card that sales were found for and
+    the card really has, in cardsight.VERSION_LABELS order (others, e.g. a
+    CardSight parallel name, after)."""
     found = set(((card.get("prices") or {}).get("variants") or {})) | set(
         ((card.get("sales_prices") or {}).get("variants") or {})
     )
-    return [label for label in cardsight.VERSION_LABELS if label in found]
+    order = {label: index for index, label in enumerate(cardsight.VERSION_LABELS)}
+    labels = sorted(found, key=lambda label: (order.get(label, len(order)), label))
+    return sports_versions.real_versions(card, labels)
 
 
 def version_options(card: dict[str, Any]) -> list[dict[str, Any]]:
-    """The base card and each version found, each with its own prices -
-    what "Which version do you have?" offers. Empty when only the base
-    card has sales."""
+    """The base card and each version found, each with its own prices and
+    a description of how to tell it apart - what "Which version do you
+    have?" offers. Empty when only the base card has sales."""
     found = versions_found(card)
     if not found:
         return []
-    return [{"version": None, "label": "Base card", "grades": _grades(card)}] + [
-        {"version": label, "label": label, "grades": _grades(card, label)} for label in found
+    return [
+        {"version": version, **sports_versions.describe(card, version), "grades": _grades(card, version)}
+        for version in [None, *found]
     ]
+
+
+def version_label(card: dict[str, Any], version: str | None) -> str | None:
+    """The version's name for this card (e.g. "Gold /2004"); None for the
+    base card."""
+    return sports_versions.describe(card, version)["label"] if version else None
 
 
 def _grades(card: dict[str, Any], version: str | None = None) -> dict[str, Any]:
@@ -269,6 +279,7 @@ def build_collection(
                 "card": card_view(card),
                 # The version you own: None is the base card.
                 "variant": item.get("variant"),
+                "variant_label": version_label(card, item.get("variant")),
                 "variant_confirmed": bool(item.get("variant_confirmed")),
                 "versions": options,
                 # Sales of other versions were found and you haven't said

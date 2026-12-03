@@ -64,51 +64,111 @@ SIGNED_TITLE = re.compile(
 # own raw and graded prices, and you say which one you own. A title only
 # counts as a version your card isn't - so a sale naming "Tiffany" is the
 # base card when your card's own set is "Topps Tiffany". Shared with
-# cardapi.
-VERSIONS = [
+# cardapi; sports_versions describes each one.
+#
+# Named editions of the whole card, checked first.
+EDITIONS = [
     ("Desert Shield", r"desert\s*shield"),
     ("Tiffany", r"\btiffany\b"),
     ("O-Pee-Chee", r"o[\s-]?pee[\s-]?chee|\bopc\b"),
-    (
-        "Error / variation",
-        r"\berrors?\b|\bvariations?\b|\bvariants?\b|\bvar\b|wrong\s*back|blank\s*back|"
-        r"no\s*name|\bnnof\b|\b(?:un)?corrected\b|\bmis-?prints?\b|\bmis-?cut\b",
-    ),
-    (
-        "Parallel",
-        r"\bparallels?\b|\brefractors?\b|\bprizm\b|\bgold\b|\bsilver\b|\bplatinum\b|"
-        r"\bfoil\b|\brainbow\b|\bholo\b|members\s*only|first\s*day\s*issue|"
-        r"electric\s*diamond|museum\s*collection|printing\s*plate|\b1/1\b|"
-        r"serial(?:ly)?\s*numbered|#['’]?d\b|numbered\s+to\b|(?:^|\s)/\d{1,4}\b",
-    ),
+    ("World of Baseball", r"world\s*of\s*baseball"),
 ]
-VERSION_PATTERNS = [(label, re.compile(pattern, re.IGNORECASE)) for label, pattern in VERSIONS]
-VERSION_LABELS = [label for label, _ in VERSIONS]
+ERROR = "Error / variation"
+# A catalogued error or variation (e.g. 1990 Topps Frank Thomas "NNOF").
+ERROR_TITLE = re.compile(
+    r"\berrors?\b|\bvariations?\b|\bvariants?\b|\bvar\b|no\s*name|\bnnof\b|\b(?:un)?corrected\b",
+    re.IGNORECASE,
+)
+# Parallels by name, most specific first; a sale gets the first that fits.
+PARALLELS = [
+    ("Gold Winner", r"gold\s*winners?"),
+    ("Refractor", r"\brefractors?\b"),
+    ("Members Only", r"members\s*only"),
+    ("First Day Issue", r"first\s*day\s*issue"),
+    ("Electric Diamond", r"electric\s*diamond"),
+    ("Museum Collection", r"museum\s*collection"),
+    ("Printing Plate", r"printing\s*plate"),
+    ("1 of 1", r"\b1/1\b|\bone\s+of\s+one\b"),
+    ("Gold", r"\bgold\b"),
+    ("Silver", r"\bsilver\b"),
+    ("Platinum", r"\bplatinum\b"),
+    ("Black", r"\bblack\b[^/]{0,25}/\s*\d"),
+    ("Rainbow", r"\brainbow\b"),
+    ("Prizm", r"\bprizm\b"),
+    ("Numbered", r"serial(?:ly)?\s*numbered|#['’]?d\b|numbered\s+to\b|(?:^|\s)/\d{1,4}\b"),
+    ("Parallel", r"\bparallels?\b"),
+]
+EDITION_PATTERNS = [(label, re.compile(pattern, re.IGNORECASE)) for label, pattern in EDITIONS]
+PARALLEL_PATTERNS = [(label, re.compile(pattern, re.IGNORECASE)) for label, pattern in PARALLELS]
+# The order versions are offered in.
+VERSION_LABELS = [label for label, _ in EDITIONS] + [ERROR] + [label for label, _ in PARALLELS]
 
-# Not a version anyone collects as this card - proofs, minis, other
-# products sharing the number - so never counted at all.
+# Not a version anyone collects as this card - proofs, minis, buybacks,
+# other products sharing the number, inserts ("#3 of 15") - so never
+# counted at all.
 OTHER_PRODUCT = re.compile(
     r"(?:press|artist'?s?|printer'?s?)\s*proofs?|\bproofs?\b|\bsamples?\b|\bpromos?\b|"
     r"\bprototypes?\b|test\s*issue|\bminis?\b|\bjumbo\b|\boversized?\b|\bmicro\b|"
-    r"\bstickers?\b|\bbox\s*bottoms?\b|\bbuy-?backs?\b|\bstamped\b|\bglossy\b|"
-    r"\bchrome\b|\bheritage\b|\barchives\b|\bcanadian\b|\buncut\b",
+    r"\bstickers?\b|\bbox\s*bottoms?\b|\bbuy-?backs?\b|\brediscover\b|\bstamped\b|\bglossy\b|"
+    r"\bchrome\b|\bheritage\b|\barchives\b|\bcanadian\b|\buncut\b|#\s*\d+\s+of\s+\d+\b",
+    re.IGNORECASE,
+)
+# One copy's printing flaw (blank back, missing foil, miscut): not a
+# version anyone else has, so never counted.
+PRINT_FLAW = re.compile(
+    r"blank\s*(?:back|front)|missing\s*(?:foil|ink|color|name)|\bno\s*(?:gold\s*|silver\s*)?foil\b|"
+    r"\bmis-?cut\b|off[\s-]*cent(?:er|re)d?|\bink\s*(?:smear|transfer|spot|blob|error)|"
+    r"wrong\s*back|\bmis-?prints?\b|print(?:ing)?\s*(?:defect|smear|flaw)|"
+    r"double\s*(?:print|image|stamp)|\bcrimp(?:ed)?\b",
+    re.IGNORECASE,
+)
+# Words that look like a version but describe the grade or the player:
+# "Pop /34", "SGC Gold Label", "Gold Glove", "gold foil" (on many base
+# cards), "Only 6000 printed".
+NOT_A_VERSION = re.compile(
+    r"\b(?:low\s+)?pop(?:ulation)?\b\.?\s*(?:report\s*)?[:#]?\s*/?\s*\d+(?:\s*(?:of|/)\s*\d+)?|"
+    r"\b(?:gold|black)\s*label\b|\bgold\s*gloves?\b|\bsilver\s*sluggers?\b|"
+    r"\bgold\s*(?:foil|stamp(?:ed|ing)?)\b|\bnone\s+graded\s+higher\b|"
+    r"\bonly\s+[\d,]+k?\s+(?:printed|made|sets?)\b",
     re.IGNORECASE,
 )
 OTHER = "other"
 
 
+def _parallel_name(text: str, own: str = "") -> str | None:
+    for label, pattern in PARALLEL_PATTERNS:
+        if pattern.search(text) and not pattern.search(own):
+            return label
+    return None
+
+
 def version_of(title: str | None, own: str = "", parallel: str | None = None) -> str | None:
-    """Which version a sale is: None for the base card, a VERSIONS label, or
-    OTHER (never counted). `own` is your card's name and set; `parallel` is
-    CardSight's own parallel tag, if it gave one."""
+    """Which version a sale is: None for the base card, a VERSION_LABELS
+    label (or CardSight's own parallel name), or OTHER (never counted).
+    `own` is your card's name and set; `parallel` is CardSight's parallel
+    tag, if it gave one."""
     title = title or ""
-    for label, pattern in VERSION_PATTERNS:
+    for label, pattern in EDITION_PATTERNS:
         if pattern.search(title) and not pattern.search(own):
             return label
     if OTHER_PRODUCT.search(title) and not OTHER_PRODUCT.search(own):
         return OTHER
+    if PRINT_FLAW.search(title):
+        return OTHER
+
+    words = NOT_A_VERSION.sub(" ", title)
+    if ERROR_TITLE.search(words) and not ERROR_TITLE.search(own):
+        return ERROR
+    name = _parallel_name(words, own)
+    if name:
+        return name
+
     if parallel:
-        return "Parallel"
+        # CardSight's tag: "Desert Shield", "Gold", "Black", ...
+        for label, pattern in EDITION_PATTERNS:
+            if pattern.search(parallel):
+                return label
+        return _parallel_name(parallel) or str(parallel).strip()[:40] or None
     return None
 
 

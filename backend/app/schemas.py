@@ -1,6 +1,6 @@
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, Field, HttpUrl
+from pydantic import BaseModel, Field, HttpUrl, StringConstraints
 
 
 Grade = Literal["RAW", "PSA_7", "PSA_8", "PSA_9", "PSA_10"]
@@ -60,9 +60,10 @@ class VariantChangeRequest(BaseModel):
 
 
 SportsGrade = Literal["RAW", "PSA_7", "PSA_8", "PSA_9", "PSA_10"]
-# The version of a sports card you own (cardsight.VERSIONS); None is the
-# base card.
-SportsVersion = Literal["Desert Shield", "Tiffany", "O-Pee-Chee", "Error / variation", "Parallel"]
+# The version of a sports card you own, one of those found for it
+# (sports.versions_found, e.g. "Desert Shield", "Gold"); None is the base
+# card.
+SportsVersion = Annotated[str, StringConstraints(min_length=1, max_length=40)]
 CARDSIGHT_ID = r"^[0-9a-fA-F-]{36}$"
 
 

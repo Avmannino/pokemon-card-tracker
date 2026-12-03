@@ -271,26 +271,37 @@ function emptyManual(search = emptySearch()) {
 }
 
 // How to tell each version apart, shown with "Which version do you have?".
-const VERSION_HINTS = {
-  null: "The regular card from packs.",
-  "Desert Shield": "Gold-foil Operation Desert Shield logo on the front (1991 Topps, sent to troops).",
-  Tiffany: "Glossy white card stock, sold only in factory sets.",
-  "O-Pee-Chee": "Canadian printing with O-Pee-Chee on the card.",
-  "Error / variation": "A known error, its corrected version, or another printed variation.",
-  Parallel: "A gold, foil, numbered or members-only version.",
-};
+// The version's name for this card ("Gold /2004"), from the options the
+// backend describes.
+function versionLabel(version, options = []) {
+  return (
+    options.find((option) => (option.version ?? null) === (version ?? null))?.label ||
+    version ||
+    "Base card"
+  );
+}
 
-function versionLabel(version) {
-  return version || "Base card";
+// How a version's raw price compares with the base card's.
+function versionVsBase(option, base) {
+  const value = option.grades?.RAW?.value;
+  const baseValue = base?.grades?.RAW?.value;
+  if (option.version == null || !value || !baseValue) return null;
+  const ratio = value / baseValue;
+  if (ratio >= 1.5) return `Raw sells for about ${ratio >= 10 ? Math.round(ratio) : ratio.toFixed(1)}× the base card.`;
+  if (ratio <= 0.67) return "Raw sells for less than the base card.";
+  return "Raw sells for about the same as the base card.";
 }
 
 // "Which version do you have?": the base card and each version found in
-// the sale titles, each with its own raw and graded prices.
+// the sale titles, each with its own raw and graded prices and how to tell
+// it apart on this card.
 function VersionChoices({ options, value, onChange, name }) {
+  const base = options.find((option) => option.version == null);
   return (
     <div className="variant-options sports-versions">
       {options.map((option) => {
         const key = option.version ?? "";
+        const comparison = versionVsBase(option, base);
         return (
           <label
             key={key}
@@ -304,7 +315,8 @@ function VersionChoices({ options, value, onChange, name }) {
             />
             <span className="variant-option-copy">
               <strong>{option.label}</strong>
-              <span>{VERSION_HINTS[option.version ?? null]}</span>
+              <span>{option.description}</span>
+              {comparison && <span className="sports-version-compare">{comparison}</span>}
               <span className="sports-version-prices">
                 {["RAW", "PSA_8", "PSA_9", "PSA_10"].map((grade) => (
                   <span key={grade}>
@@ -745,7 +757,7 @@ export default function SportsCards({ onChange }) {
         setVersionAsk(null);
         setMessage(
           !queue
-            ? `${cardName(item.card)}: ${versionLabel(choice)}.`
+            ? `${cardName(item.card)}: ${versionLabel(choice, item.versions)}.`
             : skipped.length
               ? `Done. Skipped ${skipped.length} card${skipped.length === 1 ? "" : "s"} — still under Confirm versions.`
               : "All versions confirmed."
@@ -1031,7 +1043,7 @@ export default function SportsCards({ onChange }) {
                   <span className="gallery-value">{money(item.value_total)}</span>
                   <span className="gallery-grade">
                     {cardLine(item.card)} · {gradeLabel(item.ownership_grade)}
-                    {item.variant ? ` · ${item.variant}` : ""}
+                    {item.variant ? ` · ${item.variant_label || item.variant}` : ""}
                     {item.quantity > 1 ? ` · Qty ${item.quantity}` : ""}
                   </span>
                   {item.needs_version && (
@@ -1075,7 +1087,9 @@ export default function SportsCards({ onChange }) {
                               {item.card.league && (
                                 <span className="sports-league">{leagueName(item.card.league)}</span>
                               )}
-                              {item.variant && <span className="sports-version-pill">{item.variant}</span>}
+                              {item.variant && (
+                                <span className="sports-version-pill">{item.variant_label || item.variant}</span>
+                              )}
                               {item.needs_version ? (
                                 <button
                                   type="button"
@@ -1892,7 +1906,7 @@ export default function SportsCards({ onChange }) {
                 <h2>{cardName(detailsItem.card)}</h2>
                 <span>
                   {cardLine(detailsItem.card)} · You own {gradeLabel(detailsItem.ownership_grade)}
-                  {detailsItem.variant ? ` (${detailsItem.variant})` : ""}
+                  {detailsItem.variant ? ` (${detailsItem.variant_label || detailsItem.variant})` : ""}
                   {detailsItem.quantity > 1 ? ` × ${detailsItem.quantity}` : ""}
                 </span>
               </div>

@@ -4463,6 +4463,14 @@ button.portfolio-card {
   color: #f0f4ff;
 }
 
+.sports-version-compare {
+  margin-top: 2px;
+
+  color: #ffd27a;
+
+  font-weight: 600;
+}
+
 .sports-version-ask {
   display: flex;
 

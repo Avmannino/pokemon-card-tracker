@@ -13,7 +13,7 @@ from unittest import mock
 from fastapi.testclient import TestClient
 
 from app import db, main, sports_api
-from app.services import cardapi, cardsight, sports, state_store
+from app.services import cardapi, cardsight, sports, sports_versions, state_store
 from tests.test_pricing import FakeState
 
 
@@ -460,6 +460,11 @@ class SportsApiTests(unittest.TestCase):
 
     def test_choosing_a_version_confirms_it_and_books_a_correction(self):
         item = self.client.post("/api/sports/items", json={"card": BO_REF}).json()["item"]
+        card = self.fake.cards[item["sports_card_id"]]
+        card["prices"] = {
+            **card["prices"],
+            "variants": {"Desert Shield": {"grades": {"RAW": {"value": 500.0, "sales": 2}}}},
+        }
         response = self.client.patch(f"/api/sports/items/{item['id']}", json={"variant": "Desert Shield"})
         self.assertEqual(response.status_code, 200)
         self.assertEqual((self.fake.items[item["id"]]["variant"], self.fake.items[item["id"]]["variant_confirmed"]), ("Desert Shield", True))
@@ -468,7 +473,7 @@ class SportsApiTests(unittest.TestCase):
         response = self.client.patch(f"/api/sports/items/{item['id']}", json={"variant": None})
         self.assertEqual((self.fake.items[item["id"]]["variant"], self.fake.items[item["id"]]["variant_confirmed"]), (None, True))
         self.assertEqual(
-            self.client.patch(f"/api/sports/items/{item['id']}", json={"variant": "Gold"}).status_code, 422
+            self.client.patch(f"/api/sports/items/{item['id']}", json={"variant": "Gold"}).status_code, 400
         )
 
     def test_sports_writes_refresh_the_dashboard_but_price_checks_dont(self):
@@ -635,7 +640,7 @@ class VariantTests(unittest.TestCase):
         self.assertEqual(variants["Desert Shield"]["grades"]["PSA_7"]["value"], 466.33)
         self.assertEqual(variants["Tiffany"]["grades"]["PSA_10"]["value"], 1501.0)
         self.assertEqual(variants["O-Pee-Chee"]["grades"]["TAG_9"]["value"], 20.5)
-        self.assertEqual(variants["Parallel"]["grades"]["RAW"]["value"], 30.0)
+        self.assertEqual(variants["Gold"]["grades"]["RAW"]["value"], 30.0)
         # A mini isn't a version of this card at all.
         self.assertNotIn(4.0, [g["value"] for v in variants.values() for g in v["grades"].values()])
 
@@ -654,7 +659,75 @@ class VariantTests(unittest.TestCase):
         self.assertEqual(summary["grades"]["PSA_9"]["value"], 20.0)
         self.assertEqual(summary["variants"]["Desert Shield"]["grades"]["RAW"]["value"], 500.0)
         self.assertEqual(summary["variants"]["Desert Shield"]["grades"]["PSA_9"]["value"], 300.0)
-        self.assertEqual(summary["variants"]["Parallel"]["grades"]["RAW"]["value"], 40.0)
+        self.assertEqual(summary["variants"]["Members Only"]["grades"]["RAW"]["value"], 40.0)
+
+    def test_titles_that_only_look_like_versions(self):
+        # Real sale titles that were counted as parallels or errors.
+        own = "Randy Johnson Topps Big Base Set"
+        self.assertIsNone(cardsight.version_of(
+            "RANDY JOHNSON TOPPS BIG 1989 PSA 10 GEM MINT RARE LOW Pop /34 ROOKIE #287 UNIT", own))
+        self.assertIsNone(cardsight.version_of(
+            "1992 SCORE Frank Thomas SGC 10 PRISTINE 10 Gold Label #505 Chicago Pop 1", "Frank Thomas Score"))
+        self.assertIsNone(cardsight.version_of(
+            "1989 Bowman Tiffany #426 Barry Bonds CGC 9 MINT — CGC Population 1 of 3", "Barry Bonds Bowman Tiffany"))
+        # One copy's printing flaw, a buyback, another set's insert: never counted.
+        for title in (
+            "1991 STADIUM CLUB #224 BO JACKSON ROYALS MISSING FOIL BGS 9.5",
+            "1991 Topps Stadium Club Dave Justice #26 ERRORS BLANK BACK AND NO GOLD FOIL RC",
+            "1989 Bowman Don Mattingly #176 Blank Front Error Yankees",
+            "2017 TOPPS REDISCOVER BUYBACK 1988 TOPPS SILVER FOIL #388 WADE BOGGS RED SOX AS",
+            "Ken Griffey Jr 2001 Fleer Premium \"Home Field Advantage\" FOIL #3 of 15",
+        ):
+            self.assertEqual(cardsight.version_of(title, "Topps"), cardsight.OTHER, title)
+        # Named parallels, and CardSight's tags.
+        self.assertEqual(cardsight.version_of("2004 TOPPS BLACK /53 #438 JEFF BAGWELL ASTROS", "Topps"), "Black")
+        self.assertEqual(cardsight.version_of("2004 Topps Gold Border #510 Ken Griffey Jr 0344/2004", "Topps"), "Gold")
+        self.assertEqual(cardsight.version_of("1996 Finest Baseball Refractor #285 Terrell Wade", "Finest"), "Refractor")
+        self.assertEqual(cardsight.version_of("1991 TOPPS #569 CURT SCHILLING PSA 10", "Topps", "Desert Shield"), "Desert Shield")
+        self.assertEqual(
+            cardsight.version_of("1988 Topps Future Stars #18 Al Leiter Error Card Steve George", "Topps"),
+            cardsight.ERROR,
+        )
+        self.assertEqual(
+            cardsight.version_of("1988 Topps World of Baseball Set-Break #300 Don Mattingly", "Topps"),
+            "World of Baseball",
+        )
+
+    def test_card_api_skips_other_years_in_the_title(self):
+        green = {"name": "Gary Green", "number": "184", "year": "1991", "release_name": "Topps", "set_name": "Base Set"}
+        sga = card_api_sale(78.0, 9, "Shai Gilgeous Alexander 2018-2019 Panini Prizm Green Rookie RC #184 Thunder")
+        self.assertFalse(cardapi._matches(sga, green))
+        self.assertTrue(cardapi._matches(card_api_sale(1.0, 9, "1991 Topps Gary Green #184 Rangers"), green))
+
+
+class VersionDescriptionTests(unittest.TestCase):
+    def test_each_card_gets_its_own_description(self):
+        schilling = {"name": "Curt Schilling", "number": "569", "year": "1991", "release_name": "Topps"}
+        shield = sports_versions.describe(schilling, "Desert Shield")
+        self.assertIn("#569 Curt Schilling", shield["description"])
+        self.assertIn("rounded bottom point", shield["description"])
+        self.assertIn("40 Years of Baseball", sports_versions.describe(schilling, None)["description"])
+
+        griffey = {"name": "Ken Griffey Jr.", "number": "510", "year": "2004", "release_name": "Topps"}
+        self.assertEqual(sports_versions.describe(griffey, "Gold")["label"], "Gold /2004")
+
+        leiter = {"name": "Al Leiter", "number": "18", "year": "1988", "release_name": "Future Stars"}
+        self.assertIn("Steve George", sports_versions.describe(leiter, cardsight.ERROR)["description"])
+        self.assertEqual(sports_versions.describe(leiter, None)["label"], "Corrected (Leiter pictured)")
+
+        # A hand-added card without its set: the year's Topps notes.
+        mattingly = {"name": "don mattingly", "number": "300", "year": "1988", "release_name": None}
+        self.assertIn("25,000", sports_versions.describe(mattingly, "Tiffany")["description"])
+        self.assertIn("NEW YORK-A.L.", sports_versions.describe(mattingly, "World of Baseball")["description"])
+
+    def test_versions_a_card_doesnt_have_are_left_out(self):
+        griffey = {
+            "name": "Ken Griffey, Jr.", "number": "270", "year": "1991", "release_name": "Stadium Club",
+            "prices": {"grades": {}, "variants": {}},
+            "sales_prices": {"grades": {}, "variants": {cardsight.ERROR: {"grades": {"RAW": {"value": 25, "sales": 1}}}}},
+        }
+        self.assertEqual(sports.versions_found(griffey), [])
+        self.assertEqual(sports.version_options(griffey), [])
 
 
 class CardApiTests(unittest.TestCase):

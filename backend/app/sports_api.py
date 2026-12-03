@@ -66,6 +66,12 @@ VERSIONS_MIGRATION = (
 )
 
 
+def _check_version(card: dict[str, Any], version: str | None) -> None:
+    """A version you say you have must be one found for the card."""
+    if version is not None and version not in sports.versions_found(card):
+        raise HTTPException(status_code=400, detail=f"No \"{version}\" version was found for this card.")
+
+
 def _versions_missing(exc: Exception) -> bool:
     text = str(exc)
     return "variant" in text and ("column" in text or "PGRST204" in text or "schema cache" in text)
@@ -190,6 +196,7 @@ async def add_sports_item(request: SportsAddRequest) -> dict[str, Any]:
         price_error = str(exc)
 
     card = db.save_sports_card(card_ref, summary)
+    _check_version(card, request.variant)
 
     existing = next(
         (
@@ -285,6 +292,7 @@ async def update_sports_item(item_id: str, request: SportsItemUpdate) -> dict[st
 
     # Saying which version you have answers "Which version?".
     if "variant" in fields:
+        _check_version(card, fields["variant"])
         fields["variant_confirmed"] = True
 
     if "manual_value" in fields and fields["manual_value"] is None:
