@@ -19,7 +19,7 @@ from typing import Any
 import httpx
 
 from ..config import settings
-from .cardsight import SIGNED_TITLE
+from .cardsight import SIGNED_TITLE, is_variant_sale
 
 
 BASE_URL = "https://www.thecardapi.com/api/v1/market"
@@ -37,7 +37,9 @@ EXCLUDED_TITLE = re.compile(
     r"\b(lots?|set of|complete set|team set|\d+\s*cards|reprints?|rp|custom|facsimile|proofs?|oversized?|uncut)\b",
     re.IGNORECASE,
 )
-GRADED_TITLE = re.compile(r"\b(PSA|BGS|SGC|CGC|CSG|BVG|HGA|KSA|GMA)\s*(?:GEM\s*MT\s*|MINT\s*)?(\d{1,2}(?:\.5)?)\b", re.IGNORECASE)
+# Graded copies, by the grading company in the title (any company, so a
+# TAG 9 or DCM 7 is never counted as raw).
+GRADED_TITLE = re.compile(r"\b(PSA|BGS|SGC|CGC|CSG|BVG|HGA|KSA|GMA|TAG|DCM|ISA|MNT|AGS|PGI|ACE|GAI|FGS|BCCG|PCA|RCG|AGC|EGS)\s*(?:GEM\s*MT\s*|MINT\s*)?(\d{1,2}(?:\.5)?)\b", re.IGNORECASE)
 
 NAME_SUFFIXES = {"jr", "sr", "ii", "iii", "iv", "mc", "rc"}
 SET_NOISE = {
@@ -115,9 +117,16 @@ def is_signed(record: dict[str, Any]) -> bool:
 def _matches(record: dict[str, Any], card: dict[str, Any]) -> bool:
     """The sale is this card: the player and number are in it, the year is
     within one (sets dated by season, e.g. "1990-91"), and it isn't a lot,
-    a reprint or a signed copy."""
+    a reprint, a signed copy, or a variation or parallel your card isn't
+    (e.g. a Desert Shield when you have the base 1991 Topps)."""
     title = record.get("title") or ""
     if not title or EXCLUDED_TITLE.search(title) or is_signed(record):
+        return False
+
+    own = " ".join(
+        str(card.get(key)) for key in ("name", "release_name", "set_name") if card.get(key)
+    )
+    if is_variant_sale(title, own):
         return False
 
     surname = _surname(card.get("name"))

@@ -277,6 +277,11 @@ class FakeSportsDB:
     def update_sports_card_details(self, card_id, details):
         self.cards[card_id].update(details)
 
+    def clear_sports_sales_prices(self, card_ids):
+        for card_id in card_ids:
+            self.cards[card_id]["sales_prices"] = None
+            self.cards[card_id]["sales_priced_at"] = None
+
     def save_sports_sales_prices(self, results):
         for card_id, summary in results.items():
             self.cards[card_id]["sales_prices"] = summary
@@ -342,7 +347,7 @@ class SportsApiTests(unittest.TestCase):
             "get_sports_items", "get_sports_item", "add_sports_item", "update_sports_item",
             "delete_sports_item", "sports_card_in_use", "get_last_sports_value",
             "insert_sports_value", "get_sports_value_history", "update_sports_card_details",
-            "save_sports_sales_prices",
+            "save_sports_sales_prices", "clear_sports_sales_prices",
         ):
             patches.append(mock.patch.object(db, name, getattr(self.fake, name)))
         for patcher in patches:
@@ -561,6 +566,18 @@ class SportsApiTests(unittest.TestCase):
         self.assertEqual(record["changes"][0]["change"], -0.5)
         self.assertEqual(self.fake.history[-1]["flow"], 0.0)
 
+        # Once CardSight has enough sales, the Card API values are dropped.
+        async def plenty(ids):
+            return {BO: cardsight.summarize(pricing_data(raw=[sale(1.5, day) for day in range(1, 5)]))}
+
+        with mock.patch.object(cardsight, "get_prices", plenty), \
+                mock.patch.object(sports, "REFRESH_COOLDOWN_SECONDS", 0):
+            self.client.post("/api/sports/refresh")
+        card = next(iter(self.fake.cards.values()))
+        self.assertIsNone(card["sales_prices"])
+        row = self.client.get("/api/sports/collection").json()["items"][0]
+        self.assertEqual((row["value_each"], row["value_source"]), (1.5, "cardsight"))
+
 
 def card_api_sale(price, day, title, confirmed=True, grader=None, grade=None, number=None, year=None):
     return {
@@ -569,6 +586,45 @@ def card_api_sale(price, day, title, confirmed=True, grader=None, grade=None, nu
         "listing_type": "auction", "grader": grader, "grade": grade,
         "card_number": number, "year": year,
     }
+
+
+class VariantTests(unittest.TestCase):
+    GRIFFEY = {"id": "c2", "name": "Ken Griffey, Jr.", "number": "790", "year": "1991",
+               "release_name": "Topps", "set_name": "Base Set"}
+
+    def test_variations_and_parallels_are_left_out_unless_you_own_them(self):
+        # Real titles from a Card API search for 1991 Topps Griffey #790.
+        records = [
+            card_api_sale(12.0, 25, "1991 Topps - Ken Griffey Jr #790"),
+            card_api_sale(11.99, 15, "1991 Topps - Ken Griffey Jr #790"),
+            card_api_sale(0.81, 25, "Ken Griffey, Jr. 1991 Topps #790 Mariners FREE SHIPPING StackedPacks"),
+            card_api_sale(25.0, 9, "1991 Topps - Ken Griffey Jr #790 PSA 9 40yrs Of Baseball"),
+            card_api_sale(535.52, 22, "1991 Topps Ken Griffey Jr. #790 Operation Desert Shield"),
+            card_api_sale(504.99, 20, "Topps 1991 Operation Desert Shield Ken Griffey Jr #790 Seattle Centered"),
+            card_api_sale(466.33, 26, "KEN GRIFFEY JR. PSA 7 1991 TOPPS BASEBALL #790 DESERT SHIELD MARINERS"),
+            card_api_sale(1501.0, 30, "1991 TOPPS TIFFANY #790 KEN GRIFFEY JR. HOF 4SC ELITE PSA 10"),
+            card_api_sale(20.5, 9, "1991 O-Pee-Chee - Ken Griffey Jr #790 TAG 9"),
+            card_api_sale(30.0, 9, "1991 Topps Ken Griffey Jr #790 Gold Parallel /50"),
+            card_api_sale(9.0, 9, "1991 Topps Ken Griffey Jr #790 TAG 9"),
+        ]
+        grades = cardapi.summarize(records, self.GRIFFEY)["grades"]
+        self.assertEqual((grades["RAW"]["value"], grades["RAW"]["sales"]), (11.99, 3))
+        self.assertEqual(grades["PSA_9"]["value"], 25.0)
+        self.assertNotIn("PSA_10", grades)
+        self.assertNotIn("PSA_7", grades)
+        self.assertEqual(grades["TAG_9"]["sales"], 1)
+
+        # The Tiffany is counted when it's the card you own.
+        tiffany = {**self.GRIFFEY, "release_name": "Topps Tiffany"}
+        self.assertEqual(cardapi.summarize(records, tiffany)["grades"]["PSA_10"]["value"], 1501.0)
+
+    def test_cardsight_sales_of_parallels_are_left_out(self):
+        raw = [sale(2.0, day) for day in range(1, 4)] + [
+            sale(500.0, 5, title="1991 Topps Desert Shield Bo Jackson #224"),
+            {**sale(40.0, 6), "parallel_id": "p1", "parallel_name": "Members Only"},
+        ]
+        summary = cardsight.summarize(pricing_data(raw=raw))
+        self.assertEqual((summary["grades"]["RAW"]["value"], summary["grades"]["RAW"]["sales"]), (2.0, 3))
 
 
 class CardApiTests(unittest.TestCase):

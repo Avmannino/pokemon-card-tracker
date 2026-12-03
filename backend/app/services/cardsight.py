@@ -59,6 +59,41 @@ SIGNED_TITLE = re.compile(
     re.IGNORECASE,
 )
 
+# Variations and parallels of a card, which sell for far more (or less)
+# than the base card: e.g. 1991 Topps Desert Shield and Tiffany, O-Pee-Chee
+# printings, errors, numbered and gold parallels, proofs, minis. A sale is
+# left out when its title names one - unless your card's own name or set
+# does (you own the Tiffany, or the error). Shared with cardapi.
+VARIANT_PATTERNS = [
+    re.compile(pattern, re.IGNORECASE)
+    for pattern in (
+        r"desert\s*shield",
+        r"\btiffany\b",
+        r"o[\s-]?pee[\s-]?chee|\bopc\b",
+        r"\berrors?\b",
+        r"\bvariations?\b|\bvariants?\b|\bvar\b",
+        r"wrong\s*back|blank\s*back|no\s*name|\bnnof\b",
+        r"\b(?:un)?corrected\b|\bmis-?prints?\b|\bmis-?cut\b",
+        r"\bparallels?\b|\brefractors?\b|\bprizm\b",
+        r"\bgold\b|\bsilver\b|\bplatinum\b|\bfoil\b|\brainbow\b|\bholo\b",
+        r"members\s*only|first\s*day\s*issue|electric\s*diamond|museum\s*collection",
+        r"(?:press|artist'?s?|printer'?s?)\s*proofs?|\bproofs?\b",
+        r"\bsamples?\b|\bpromos?\b|\bprototypes?\b|test\s*issue",
+        r"printing\s*plate|\b1/1\b|serial(?:ly)?\s*numbered|#['’]?d\b|numbered\s+to\b|(?:^|\s)/\d{1,4}\b",
+        r"\bminis?\b|\bjumbo\b|\boversized?\b|\bmicro\b|\bstickers?\b|\bbox\s*bottoms?\b",
+        r"\bbuy-?backs?\b|\bstamped\b|\bglossy\b|\bchrome\b|\bheritage\b|\barchives\b",
+        r"\bcanadian\b|\buncut\b",
+    )
+]
+
+
+def is_variant_sale(title: str | None, own: str = "") -> bool:
+    """The sale is a variation or parallel your card isn't. `own` is your
+    card's name and set."""
+    title = title or ""
+    return any(pattern.search(title) and not pattern.search(own) for pattern in VARIANT_PATTERNS)
+
+
 # "Ken Griffey Jr." is "Ken Griffey, Jr." in the catalog, so a search that
 # finds nothing is retried by surname without these.
 NAME_SUFFIXES = {"jr", "sr", "ii", "iii", "iv"}
@@ -271,20 +306,26 @@ def grade_key(company: str | None, grade_value: Any) -> str:
     return f"{(company or '').strip().upper()}_{value}"
 
 
-def _sales(records: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+def _sales(records: list[dict[str, Any]] | None, own: str = "") -> list[dict[str, Any]]:
+    """Single sales of this card: not lots, signed copies, or a parallel or
+    variation (CardSight's own parallel tag, or the title - see
+    is_variant_sale)."""
     sales = [
         record for record in records or []
         if isinstance(record.get("price"), (int, float))
         and record["price"] > 0
+        and not record.get("parallel_id")
+        and not record.get("parallel_name")
         and not LOT_TITLE.search(record.get("title") or "")
         and not SIGNED_TITLE.search(record.get("title") or "")
+        and not is_variant_sale(record.get("title"), own)
     ]
     sales.sort(key=lambda record: record.get("date") or "", reverse=True)
     return sales
 
 
-def _grade_summary(records: list[dict[str, Any]] | None) -> dict[str, Any] | None:
-    sales = _sales(records)
+def _grade_summary(records: list[dict[str, Any]] | None, own: str = "") -> dict[str, Any] | None:
+    sales = _sales(records, own)
     if not sales:
         return None
 
@@ -308,23 +349,27 @@ def summarize(data: dict[str, Any], now: datetime | None = None) -> dict[str, An
     raw_records = (data.get("raw") or {}).get("records") or []
     grades: dict[str, Any] = {}
 
-    raw = _grade_summary(raw_records)
+    card = data.get("card") or {}
+    card_set = card.get("set") or {}
+    own = " ".join(
+        str(part) for part in (card.get("name"), card_set.get("release"), card_set.get("name")) if part
+    )
+
+    raw = _grade_summary(raw_records, own)
     if raw:
         grades["RAW"] = raw
 
     for company in data.get("graded") or []:
         for grade in company.get("grades") or []:
-            summary = _grade_summary(grade.get("records"))
+            summary = _grade_summary(grade.get("records"), own)
             if summary:
                 grades[grade_key(company.get("company_name"), grade.get("grade_value"))] = summary
 
     photo = next(
-        (record.get("image_url") for record in _sales(raw_records) if record.get("image_url")),
+        (record.get("image_url") for record in _sales(raw_records, own) if record.get("image_url")),
         None,
     )
 
-    card = data.get("card") or {}
-    card_set = card.get("set") or {}
     return {
         "card": {
             "name": card.get("name"),

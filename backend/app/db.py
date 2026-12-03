@@ -508,6 +508,12 @@ def save_sports_sales_prices(results: dict[str, dict[str, Any]]) -> None:
         ).eq("id", card_id).execute()
 
 
+def clear_sports_sales_prices(card_ids: list[str]) -> None:
+    _client().table("sports_cards").update(
+        {"sales_prices": None, "sales_priced_at": None}
+    ).in_("id", list(card_ids)).execute()
+
+
 def save_sports_card_prices(updates: list[tuple[dict[str, Any], dict[str, Any]]]) -> None:
     """Replaces the cached prices of many cards: (saved row, summary)."""
     payload = [_sports_card_payload(card, prices) for card, prices in updates]

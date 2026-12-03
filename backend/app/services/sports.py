@@ -425,6 +425,21 @@ async def refresh_prices(reason: str = "manual", now: datetime | None = None) ->
         for card_id, summary in sales.items():
             after[card_id]["sales_prices"] = summary
 
+        # Cards CardSight now has enough sales for drop their old Card API
+        # values, so outdated figures never linger.
+        stale = [
+            card_id for card_id, card in after.items()
+            if card.get("sales_prices")
+            and not needs_sales_lookup(card, grades_owned.get(card_id, set()))
+        ]
+        if stale:
+            try:
+                db.clear_sports_sales_prices(stale)
+                for card_id in stale:
+                    after[card_id]["sales_prices"] = None
+            except Exception:
+                logger.warning("Couldn't clear old Card API values", exc_info=True)
+
         # Only this refresh's changes are kept (replaced by the next one),
         # never a history. For the chart's sports total, value moves are
         # market movement; cards valued for the first time (or no longer
