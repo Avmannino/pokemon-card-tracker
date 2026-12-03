@@ -700,16 +700,37 @@ export default function SportsCards({ onChange }) {
 
   function askVersion(item, queue = false) {
     setModalError("");
-    setVersionAsk({ item, choice: item.variant ?? null, queue });
+    setVersionAsk({ item, choice: item.variant ?? null, queue, skipped: [] });
   }
 
-  function nextToConfirm(items, afterId = null) {
-    return items.find((item) => item.needs_version && item.id !== afterId) || null;
+  // The next card still to confirm, passing over the current one and any
+  // skipped this round (they stay unconfirmed in the list).
+  function nextToConfirm(items, afterId = null, skipped = []) {
+    return (
+      items.find(
+        (item) => item.needs_version && item.id !== afterId && !skipped.includes(item.id)
+      ) || null
+    );
+  }
+
+  function skipVersion() {
+    const { item, skipped = [] } = versionAsk;
+    const nowSkipped = [...skipped, item.id];
+    const next = nextToConfirm(data?.items || [], item.id, nowSkipped);
+    setModalError("");
+    if (next) {
+      setVersionAsk({ item: next, choice: next.variant ?? null, queue: true, skipped: nowSkipped });
+    } else {
+      setVersionAsk(null);
+      setMessage(
+        `Skipped ${nowSkipped.length} card${nowSkipped.length === 1 ? "" : "s"} — still under Confirm versions.`
+      );
+    }
   }
 
   async function saveVersion(event) {
     event.preventDefault();
-    const { item, choice, queue } = versionAsk;
+    const { item, choice, queue, skipped = [] } = versionAsk;
     setSavingVersion(true);
     setModalError("");
     try {
@@ -717,13 +738,17 @@ export default function SportsCards({ onChange }) {
       const fresh = await getSportsCollection();
       setData(fresh);
       onChange?.();
-      const next = queue ? nextToConfirm(fresh.items || [], item.id) : null;
+      const next = queue ? nextToConfirm(fresh.items || [], item.id, skipped) : null;
       if (next) {
-        setVersionAsk({ item: next, choice: next.variant ?? null, queue: true });
+        setVersionAsk({ item: next, choice: next.variant ?? null, queue: true, skipped });
       } else {
         setVersionAsk(null);
         setMessage(
-          queue ? "All versions confirmed." : `${cardName(item.card)}: ${versionLabel(choice)}.`
+          !queue
+            ? `${cardName(item.card)}: ${versionLabel(choice)}.`
+            : skipped.length
+              ? `Done. Skipped ${skipped.length} card${skipped.length === 1 ? "" : "s"} — still under Confirm versions.`
+              : "All versions confirmed."
         );
       }
     } catch (err) {
@@ -1840,6 +1865,11 @@ export default function SportsCards({ onChange }) {
               <button type="button" className="secondary-button" onClick={() => setVersionAsk(null)}>
                 {versionAsk.queue ? "Stop" : "Cancel"}
               </button>
+              {versionAsk.queue && (
+                <button type="button" className="secondary-button" onClick={skipVersion} disabled={savingVersion}>
+                  Skip
+                </button>
+              )}
               <button type="submit" disabled={savingVersion}>
                 {savingVersion ? "Saving…" : versionAsk.queue ? "Save & next" : "Save"}
               </button>
