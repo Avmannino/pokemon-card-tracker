@@ -61,9 +61,10 @@ SIGNED_TITLE = re.compile(
 
 # Variations and parallels of a card, which sell for far more (or less)
 # than the base card: e.g. 1991 Topps Desert Shield and Tiffany, O-Pee-Chee
-# printings, errors, numbered and gold parallels, proofs, minis. A sale is
-# left out when its title names one - unless your card's own name or set
-# does (you own the Tiffany, or the error). Shared with cardapi.
+# printings, errors, numbered and gold parallels, proofs, minis. A raw sale
+# is left out when its title names one - unless your card's own name or set
+# does (you own the Tiffany, or the error). Graded values keep every sale:
+# they're a general guide to what graded copies bring. Shared with cardapi.
 VARIANT_PATTERNS = [
     re.compile(pattern, re.IGNORECASE)
     for pattern in (
@@ -306,26 +307,39 @@ def grade_key(company: str | None, grade_value: Any) -> str:
     return f"{(company or '').strip().upper()}_{value}"
 
 
-def _sales(records: list[dict[str, Any]] | None, own: str = "") -> list[dict[str, Any]]:
-    """Single sales of this card: not lots, signed copies, or a parallel or
-    variation (CardSight's own parallel tag, or the title - see
-    is_variant_sale)."""
+def _is_variant(record: dict[str, Any], own: str) -> bool:
+    """A parallel or variation: CardSight's own parallel tag, or the title
+    (see is_variant_sale)."""
+    return bool(
+        record.get("parallel_id")
+        or record.get("parallel_name")
+        or is_variant_sale(record.get("title"), own)
+    )
+
+
+def _sales(
+    records: list[dict[str, Any]] | None,
+    own: str = "",
+    base_only: bool = False,
+) -> list[dict[str, Any]]:
+    """Single sales of this card: not lots or signed copies, and with
+    `base_only` (raw values) not a parallel or variation either."""
     sales = [
         record for record in records or []
         if isinstance(record.get("price"), (int, float))
         and record["price"] > 0
-        and not record.get("parallel_id")
-        and not record.get("parallel_name")
         and not LOT_TITLE.search(record.get("title") or "")
         and not SIGNED_TITLE.search(record.get("title") or "")
-        and not is_variant_sale(record.get("title"), own)
+        and not (base_only and _is_variant(record, own))
     ]
     sales.sort(key=lambda record: record.get("date") or "", reverse=True)
     return sales
 
 
-def _grade_summary(records: list[dict[str, Any]] | None, own: str = "") -> dict[str, Any] | None:
-    sales = _sales(records, own)
+def _grade_summary(
+    records: list[dict[str, Any]] | None, own: str = "", base_only: bool = False
+) -> dict[str, Any] | None:
+    sales = _sales(records, own, base_only)
     if not sales:
         return None
 
@@ -355,7 +369,7 @@ def summarize(data: dict[str, Any], now: datetime | None = None) -> dict[str, An
         str(part) for part in (card.get("name"), card_set.get("release"), card_set.get("name")) if part
     )
 
-    raw = _grade_summary(raw_records, own)
+    raw = _grade_summary(raw_records, own, base_only=True)
     if raw:
         grades["RAW"] = raw
 
@@ -366,7 +380,7 @@ def summarize(data: dict[str, Any], now: datetime | None = None) -> dict[str, An
                 grades[grade_key(company.get("company_name"), grade.get("grade_value"))] = summary
 
     photo = next(
-        (record.get("image_url") for record in _sales(raw_records, own) if record.get("image_url")),
+        (record.get("image_url") for record in _sales(raw_records, own, base_only=True) if record.get("image_url")),
         None,
     )
 

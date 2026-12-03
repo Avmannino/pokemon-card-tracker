@@ -117,16 +117,10 @@ def is_signed(record: dict[str, Any]) -> bool:
 def _matches(record: dict[str, Any], card: dict[str, Any]) -> bool:
     """The sale is this card: the player and number are in it, the year is
     within one (sets dated by season, e.g. "1990-91"), and it isn't a lot,
-    a reprint, a signed copy, or a variation or parallel your card isn't
-    (e.g. a Desert Shield when you have the base 1991 Topps)."""
+    a reprint or a signed copy. (Variations are checked in summarize: they're
+    left out of raw values only.)"""
     title = record.get("title") or ""
     if not title or EXCLUDED_TITLE.search(title) or is_signed(record):
-        return False
-
-    own = " ".join(
-        str(card.get(key)) for key in ("name", "release_name", "set_name") if card.get(key)
-    )
-    if is_variant_sale(title, own):
         return False
 
     surname = _surname(card.get("name"))
@@ -166,6 +160,9 @@ def _grade_key(record: dict[str, Any]) -> str:
 def summarize(records: list[dict[str, Any]], card: dict[str, Any], now: datetime | None = None) -> dict[str, Any]:
     """The card's value per grade from its matching confirmed sales. Only
     these figures are kept - never the sales."""
+    own = " ".join(
+        str(card.get(key)) for key in ("name", "release_name", "set_name") if card.get(key)
+    )
     by_grade: dict[str, list[dict[str, Any]]] = {}
     for record in records:
         price = record.get("price")
@@ -173,7 +170,12 @@ def summarize(records: list[dict[str, Any]], card: dict[str, Any], now: datetime
             continue
         if not _matches(record, card):
             continue
-        by_grade.setdefault(_grade_key(record), []).append(record)
+        key = _grade_key(record)
+        # Raw values are the version you own (e.g. not a Desert Shield);
+        # graded values keep every sale, as a general guide.
+        if key == "RAW" and is_variant_sale(record.get("title"), own):
+            continue
+        by_grade.setdefault(key, []).append(record)
 
     grades = {}
     for key, sales in by_grade.items():

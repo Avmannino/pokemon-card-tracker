@@ -592,7 +592,7 @@ class VariantTests(unittest.TestCase):
     GRIFFEY = {"id": "c2", "name": "Ken Griffey, Jr.", "number": "790", "year": "1991",
                "release_name": "Topps", "set_name": "Base Set"}
 
-    def test_variations_and_parallels_are_left_out_unless_you_own_them(self):
+    def test_variations_are_left_out_of_raw_values_unless_you_own_them(self):
         # Real titles from a Card API search for 1991 Topps Griffey #790.
         records = [
             card_api_sale(12.0, 25, "1991 Topps - Ken Griffey Jr #790"),
@@ -609,22 +609,26 @@ class VariantTests(unittest.TestCase):
         ]
         grades = cardapi.summarize(records, self.GRIFFEY)["grades"]
         self.assertEqual((grades["RAW"]["value"], grades["RAW"]["sales"]), (11.99, 3))
+        self.assertEqual(grades["TAG_9"]["sales"], 2)
+        # Graded values keep every sale, variations included, as a guide.
         self.assertEqual(grades["PSA_9"]["value"], 25.0)
-        self.assertNotIn("PSA_10", grades)
-        self.assertNotIn("PSA_7", grades)
-        self.assertEqual(grades["TAG_9"]["sales"], 1)
+        self.assertEqual(grades["PSA_10"]["value"], 1501.0)
+        self.assertEqual(grades["PSA_7"]["value"], 466.33)
 
-        # The Tiffany is counted when it's the card you own.
-        tiffany = {**self.GRIFFEY, "release_name": "Topps Tiffany"}
-        self.assertEqual(cardapi.summarize(records, tiffany)["grades"]["PSA_10"]["value"], 1501.0)
+        # Raw Desert Shield sales count when it's the card you own.
+        desert_shield = {**self.GRIFFEY, "set_name": "Desert Shield"}
+        raw = cardapi.summarize(records, desert_shield)["grades"]["RAW"]
+        self.assertEqual(raw["sales"], 5)
 
-    def test_cardsight_sales_of_parallels_are_left_out(self):
+    def test_cardsight_parallels_are_left_out_of_raw_values_only(self):
         raw = [sale(2.0, day) for day in range(1, 4)] + [
             sale(500.0, 5, title="1991 Topps Desert Shield Bo Jackson #224"),
             {**sale(40.0, 6), "parallel_id": "p1", "parallel_name": "Members Only"},
         ]
-        summary = cardsight.summarize(pricing_data(raw=raw))
+        psa9 = [sale(20.0, 7), sale(300.0, 8, title="1991 Topps Desert Shield Bo Jackson #224 PSA 9")]
+        summary = cardsight.summarize(pricing_data(raw=raw, psa9=psa9))
         self.assertEqual((summary["grades"]["RAW"]["value"], summary["grades"]["RAW"]["sales"]), (2.0, 3))
+        self.assertEqual(summary["grades"]["PSA_9"]["sales"], 2)
 
 
 class CardApiTests(unittest.TestCase):
