@@ -1,5 +1,6 @@
 import json
 import logging
+import threading
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -33,8 +34,17 @@ from .services.valuation import (
 logger = logging.getLogger("main")
 
 
+def _warm_cache() -> None:
+    try:
+        cache.get()
+    except Exception:
+        logger.exception("Building the collection at startup failed")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # Built as soon as the backend starts, so the first visit doesn't wait.
+    threading.Thread(target=_warm_cache, daemon=True).start()
     yield
 
 
@@ -108,13 +118,13 @@ def _variant_info(item: dict[str, Any], card: dict[str, Any]) -> dict[str, Any]:
 def serialize_collection_item(
     item: dict[str, Any],
     card: dict[str, Any],
-    snapshots: list[dict[str, Any]] | None = None,
+    history: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """`snapshots` newest first; fetched when not given."""
-    if snapshots is None:
-        snapshots = db.get_price_snapshots(card["id"])
+    """`history`: the card's prices, oldest first; fetched when not given."""
+    if history is None:
+        history = list(reversed(db.get_price_snapshots(card["id"])))
 
-    market_values = build_market_values(snapshots, card)
+    market_values = build_market_values(list(reversed(history)), card)
 
     owned_grade = item["ownership_grade"]
     owned_estimate = market_values.get(owned_grade, {}).get("estimate")
@@ -128,7 +138,7 @@ def serialize_collection_item(
         # The price movement of the grade you own (raw or PSA) over a day, a
         # week and a month - never another grade's movement standing in.
         "owned_grade_changes": value_changes(
-            snapshots, owned_grade, card=card, added_at=item.get("created_at")
+            history, owned_grade, card=card, added_at=item.get("created_at")
         ),
         "variant_info": _variant_info(item, card),
         "owned_market_value_total": (
@@ -174,7 +184,9 @@ async def search(
 
 def _load_collection_data() -> dict[str, Any]:
     """Everything the collection and dashboard are built from, read once
-    for both."""
+    for both. Reads that don't depend on each other run side by side."""
+    sports_totals = db.reads.submit(_load_sports_totals)
+    last_syncs = db.reads.submit(price_sync.last_finished_syncs)
     items = db.get_collection_items()
 
     events_recorded = True
@@ -194,14 +206,16 @@ def _load_collection_data() -> dict[str, Any]:
         event["card_id"] for event in events
     }
 
+    cards = db.reads.submit(db.get_cards, card_ids)
+
     return {
         "items": items,
         "events": events,
         "events_recorded": events_recorded,
-        "cards": db.get_cards(card_ids),
         "snapshots": db.get_price_snapshots_for_cards(card_ids),
-        "last_syncs": price_sync.last_finished_syncs(),
-        **_load_sports_totals(),
+        "cards": cards.result(),
+        "last_syncs": last_syncs.result(),
+        **sports_totals.result(),
     }
 
 
@@ -241,9 +255,7 @@ def _build_collection(data: dict[str, Any]) -> dict[str, Any]:
         card = data["cards"].get(item["card_id"])
         if card:
             serialized.append(
-                serialize_collection_item(
-                    item, card, list(reversed(data["snapshots"].get(card["id"], [])))
-                )
+                serialize_collection_item(item, card, data["snapshots"].get(card["id"], []))
             )
 
     known_totals = [
@@ -311,7 +323,8 @@ def _build_responses() -> dict[str, Any]:
 def _json_bytes(value: Any) -> bytes:
     # As FastAPI's own JSON responses: compact, UTF-8, never NaN.
     return json.dumps(
-        jsonable_encoder(value),
+        value,
+        default=jsonable_encoder,
         ensure_ascii=False,
         allow_nan=False,
         separators=(",", ":"),
@@ -346,17 +359,21 @@ def grading_opportunities(
     return result
 
 
-def _record_add_event(item: dict[str, Any]) -> None:
+def _record_add_event(
+    item: dict[str, Any],
+    card: dict[str, Any] | None = None,
+    snapshots: list[dict[str, Any]] | None = None,
+) -> None:
     """Book the card's entry into the collection at its market value right
-    now. If this fails (e.g. the table doesn't exist yet), the schema.sql
+    now (its card and prices are read when not given). If this fails (e.g. the table doesn't exist yet), the schema.sql
     backfill or the dashboard fall back to the row's creation time."""
     try:
         price = lot_price(
-            db.get_price_snapshots(item["card_id"]),
+            db.get_price_snapshots(item["card_id"]) if snapshots is None else snapshots,
             item["ownership_grade"],
             added_at=item["created_at"],
             moment=item["created_at"],
-            card=db.get_card(item["card_id"]),
+            card=card or db.get_card(item["card_id"]),
         )
         db.insert_collection_event(
             collection_item_id=item["id"],
@@ -407,8 +424,8 @@ async def add_to_collection(
             },
         )
 
-    if request.variant_confirmed:
-        db.set_item_variant_confirmed(item["id"])
+    if request.variant_confirmed and db.set_item_variant_confirmed(item["id"]):
+        item = {**item, "variant_confirmed_at": db.utc_now_iso()}
 
     # One PokeTrace call for the card you just added, so it shows a price
     # straight away instead of waiting for the next scheduled pull. This is
@@ -423,18 +440,19 @@ async def add_to_collection(
             "Price fetch failed for newly added card %s", card["id"]
         )
 
+    card = db.get_card(card["id"])
+    snapshots = db.get_price_snapshots(card["id"])
+
     # Recorded after the price fetch, so the entry is valued at the price
     # you'd see for it right now.
-    _record_add_event(item)
-
-    card = db.get_card(card["id"])
+    _record_add_event(item, card, snapshots)
 
     # The card goes where its value puts it, whichever page added it: under
     # $2 each into Small Hits, $2 or more into the main collection. With no
     # price yet (e.g. a graded card before you enter PSA values), it stays
     # where you added it.
     value_each = (
-        build_market_values(db.get_price_snapshots(card["id"]), card)
+        build_market_values(snapshots, card)
         .get(item["ownership_grade"], {})
         .get("estimate")
     )
@@ -447,7 +465,7 @@ async def add_to_collection(
             logger.exception("Placing new card %s by value failed", item["id"])
 
     return {
-        "item": serialize_collection_item(item, card),
+        "item": serialize_collection_item(item, card, list(reversed(snapshots))),
         "price_error": price_error,
     }
 

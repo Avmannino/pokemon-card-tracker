@@ -1324,6 +1324,14 @@ h2 {
   color: #b9d3ff;
 }
 
+.variant-pill.small-hit-pill {
+  border-color: #7a6130;
+
+  background: #33280f;
+
+  color: #f0cf8a;
+}
+
 .variant-also {
   color: #c9a45a;
 

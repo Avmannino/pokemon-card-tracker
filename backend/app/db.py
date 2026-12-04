@@ -1,5 +1,7 @@
 import logging
 import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from typing import Any
 
@@ -293,34 +295,145 @@ def get_cards(card_ids) -> dict[str, dict[str, Any]]:
 _price_changes_missing = False
 
 
+# The price history, kept in memory between requests: it's by far the most
+# data the app reads, and prices are only ever added. Each card's list is
+# replaced, never changed, when it gets new prices.
+_history_lock = threading.Lock()
+_history: dict[str, list[dict[str, Any]]] = {}
+# The newest price_snapshots id the history includes; None before it's loaded.
+_history_last_id: int | None = None
+_history_loaded_at = 0.0
+# Reloaded after a sync once this old, for rows edited straight in Supabase.
+HISTORY_MAX_AGE_SECONDS = 20 * 3600
+# The view is worked out for every card a request asks for, once per page
+# of it, so a few cards at a time is far quicker than all of them at once.
+HISTORY_CARDS_PER_READ = 15
+
+# Reads that can run side by side. Its threads keep their own clients.
+reads = ThreadPoolExecutor(max_workers=4, thread_name_prefix="db-read")
+
+
 def get_price_snapshots_for_cards(card_ids) -> dict[str, list[dict[str, Any]]]:
     """Each card's price history (oldest first) - no row cap, since the
     performance history needs every price change, not just the latest.
 
-    Read from the price_changes view, which leaves out rows that only
+    Only prices saved since the last call are read; don't change the lists."""
+    global _history_last_id, _history_loaded_at
+
+    ids = list(dict.fromkeys(card_ids))
+    if not ids:
+        return {}
+
+    with _history_lock:
+        if _history_last_id is None:
+            newest = (
+                _client().table("price_snapshots").select("id")
+                .order("id", desc=True).limit(1).execute().data
+            )
+            _history.clear()
+            _history_loaded_at = time.monotonic()
+            _history_last_id = newest[0]["id"] if newest else 0
+        else:
+            _add_new_prices()
+
+        _history.update(_read_history([card_id for card_id in ids if card_id not in _history]))
+        return {card_id: _history[card_id] for card_id in ids}
+
+
+def forget_old_price_history() -> None:
+    """Makes the next read load everything again, if it's been a while."""
+    global _history_last_id
+
+    with _history_lock:
+        if time.monotonic() - _history_loaded_at > HISTORY_MAX_AGE_SECONDS:
+            _history_last_id = None
+
+
+def _add_new_prices() -> None:
+    global _history_last_id
+
+    last_id = _history_last_id
+    rows = _fetch_all(
+        lambda: _client().table("price_snapshots").select("*").gt("id", last_id).order("id")
+    )
+    new: dict[str, list[dict[str, Any]]] = {}
+    for row in rows:
+        if row["card_id"] in _history:
+            new.setdefault(row["card_id"], []).append(row)
+
+    merged = {card_id: merge_prices(_history[card_id], added) for card_id, added in new.items()}
+    reload = [card_id for card_id, history in merged.items() if history is None]
+    merged.update(_read_history(reload))
+
+    _history.update(merged)
+    if rows:
+        _history_last_id = rows[-1]["id"]
+
+
+def merge_prices(
+    history: list[dict[str, Any]], added: list[dict[str, Any]]
+) -> list[dict[str, Any]] | None:
+    """A card's history with newly saved prices, leaving out repeats exactly
+    as the price_changes view does. None when a price belongs before ones
+    already there, where a repeat left out earlier could matter."""
+    def position(row):
+        return row["observed_at"], row["id"]
+
+    rows = list(history)
+    known = {row["id"] for row in rows}
+
+    for row in added:
+        if row["id"] in known:
+            continue
+
+        series = [
+            other for other in rows
+            if other["grade"] == row["grade"] and other["source"] == row["source"]
+        ]
+        if series and position(row) < position(series[-1]):
+            return None
+        # Kept only as the newest price, which it no longer is.
+        if len(series) > 1 and series[-2]["value"] == series[-1]["value"]:
+            rows = [other for other in rows if other is not series[-1]]
+        rows.append(row)
+
+    return sorted(rows, key=position)
+
+
+def _read_history(card_ids: list[str]) -> dict[str, list[dict[str, Any]]]:
+    """Read from the price_changes view, which leaves out rows that only
     repeat the price before them (the history is identical, at about a
     quarter of the rows). Falls back to every row until
     supabase/migrations/2026-10-27_price_changes_view.sql is run."""
     global _price_changes_missing
 
-    ids = list(card_ids)
-    result: dict[str, list[dict[str, Any]]] = {card_id: [] for card_id in ids}
-    if not ids:
+    result: dict[str, list[dict[str, Any]]] = {card_id: [] for card_id in card_ids}
+    if not card_ids:
         return result
 
-    def query(table: str):
-        return lambda: (
-            _client().table(table)
-            .select("*")
-            .in_("card_id", ids)
-            .order("observed_at")
-            .order("id")
-        )
+    def read(table: str) -> list[dict[str, Any]]:
+        chunks = [
+            card_ids[start:start + HISTORY_CARDS_PER_READ]
+            for start in range(0, len(card_ids), HISTORY_CARDS_PER_READ)
+        ]
+
+        def read_chunk(chunk):
+            return _fetch_all(
+                lambda: (
+                    _client().table(table)
+                    .select("*")
+                    .in_("card_id", chunk)
+                    .order("observed_at")
+                    .order("id")
+                )
+            )
+
+        return [row for rows in reads.map(read_chunk, chunks) for row in rows]
 
     rows = None
     if not _price_changes_missing:
         try:
-            rows = _fetch_all(query("price_changes"))
+            rows = read("price_changes")
         except Exception as exc:
             if "price_changes" not in str(exc) and "PGRST205" not in str(exc):
                 raise
@@ -331,10 +444,10 @@ def get_price_snapshots_for_cards(card_ids) -> dict[str, list[dict[str, Any]]]:
             )
 
     if rows is None:
-        rows = _fetch_all(query("price_snapshots"))
+        rows = read("price_snapshots")
 
     for row in rows:
-        result.setdefault(row["card_id"], []).append(row)
+        result[row["card_id"]].append(row)
 
     return result
 

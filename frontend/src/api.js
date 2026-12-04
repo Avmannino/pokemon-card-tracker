@@ -18,6 +18,39 @@ function applyCardImages(value) {
 const API_BASE_URL =
   import.meta.env.VITE_API_BASE_URL || "http://localhost:8000";
 
+// What the page opens with. The last response to each is kept in this
+// browser, so your cards show straight away while fresh ones load.
+const SAVED_PATHS = ["/api/collection", "/api/portfolio/dashboard", "/api/grading-opportunities"];
+const SAVED_RESPONSES = "saved-responses";
+
+function saveResponse(path, response) {
+  if (!response.ok || !SAVED_PATHS.includes(path.split("?")[0])) {
+    return;
+  }
+
+  // Unavailable in some private windows; the page just loads without it.
+  try {
+    const copy = response.clone();
+    caches
+      .open(SAVED_RESPONSES)
+      .then((saved) => saved.put(`${API_BASE_URL}${path}`, copy))
+      .catch(() => {});
+  } catch {
+    // Nothing saved.
+  }
+}
+
+// The last response saved for a GET path, or null.
+async function savedResponse(path) {
+  try {
+    const saved = await caches.open(SAVED_RESPONSES);
+    const response = await saved.match(`${API_BASE_URL}${path}`, { ignoreVary: true });
+    return response ? applyCardImages(await response.json()) : null;
+  } catch {
+    return null;
+  }
+}
+
 async function request(path, options = {}) {
   const response = await fetch(`${API_BASE_URL}${path}`, {
     headers: {
@@ -26,6 +59,10 @@ async function request(path, options = {}) {
     },
     ...options,
   });
+
+  if (!options.method) {
+    saveResponse(path, response);
+  }
 
   let payload = null;
 
@@ -54,15 +91,31 @@ export function getCollection() {
   return request("/api/collection");
 }
 
+export function getSavedCollection() {
+  return savedResponse("/api/collection");
+}
+
 export function getPortfolioDashboard() {
   return request("/api/portfolio/dashboard");
+}
+
+export function getSavedPortfolioDashboard() {
+  return savedResponse("/api/portfolio/dashboard");
 }
 
 // Raw cards ranked by grading upside, from stored prices only. `gradingCost`
 // null = the backend's default.
 export function getGradingOpportunities(gradingCost = null) {
+  return request(gradingOpportunitiesPath(gradingCost));
+}
+
+export function getSavedGradingOpportunities(gradingCost = null) {
+  return savedResponse(gradingOpportunitiesPath(gradingCost));
+}
+
+function gradingOpportunitiesPath(gradingCost) {
   const params = gradingCost === null ? "" : `?grading_cost=${encodeURIComponent(gradingCost)}`;
-  return request(`/api/grading-opportunities${params}`);
+  return `/api/grading-opportunities${params}`;
 }
 
 // Grading checker: cards on PriceCharting matching `query`.

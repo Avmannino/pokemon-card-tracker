@@ -4,6 +4,7 @@ import {
   addCollectionItem,
   deleteCollectionItem,
   getCollection,
+  getSavedCollection,
   getRefreshStatus,
   saveGradedValues,
   searchCards,
@@ -443,6 +444,7 @@ function App() {
   const searchBackdropPressed = useRef(false);
 
   const [addForm, setAddForm] = useState(emptyAddForm());
+  const [adding, setAdding] = useState(false);
   const [psaForm, setPsaForm] = useState(emptyPsaForm());
   // Collection rows whose quantity change is being saved.
   const [savingQty, setSavingQty] = useState({});
@@ -453,16 +455,37 @@ function App() {
   const [dashboardVersion, setDashboardVersion] = useState(0);
   const { zoomedCard, openZoom, closeZoom } = useCardZoom();
 
-  // `quiet`: refresh in the background, keeping the table on screen.
-  async function loadCollection({ quiet = false } = {}) {
-    if (!quiet) {
-      setLoadingCollection(true);
+  // Counts loads, so one overtaken by a newer load is ignored.
+  const latestLoad = useRef(0);
+  const collectionLoaded = useRef(false);
+
+  // Refreshes in the background: the table stays on screen. On the page's
+  // first load it opens with the cards saved from last time, and the
+  // dashboard loads itself.
+  async function loadCollection({ first = false } = {}) {
+    latestLoad.current += 1;
+    const thisLoad = latestLoad.current;
+
+    if (first) {
+      getSavedCollection().then((saved) => {
+        if (saved && !collectionLoaded.current) {
+          setCollection(saved);
+          setLoadingCollection(false);
+        }
+      });
     }
 
     try {
       const data = await getCollection();
+      if (thisLoad !== latestLoad.current) {
+        return;
+      }
+
+      collectionLoaded.current = true;
       setCollection(data);
-      setDashboardVersion((version) => version + 1);
+      if (!first) {
+        setDashboardVersion((version) => version + 1);
+      }
     } catch (err) {
       setError(err.message);
     } finally {
@@ -514,7 +537,7 @@ function App() {
   }
 
   useEffect(() => {
-    loadCollection();
+    loadCollection({ first: true });
     loadRefreshStatus();
   }, []);
 
@@ -557,9 +580,11 @@ function App() {
     [collection.items]
   );
 
+  // Searching covers every Pokemon card you own, small hits included.
+  const searchingCollection = collectionQuery.trim() !== "";
   const filteredItems = useMemo(
-    () => filterItems(regularItems, collectionQuery),
-    [regularItems, collectionQuery]
+    () => filterItems(searchingCollection ? collection.items : regularItems, collectionQuery),
+    [collection.items, regularItems, searchingCollection, collectionQuery]
   );
   const filteredSmallHits = useMemo(
     () => filterItems(smallHitItems, smallHitsQuery),
@@ -900,14 +925,14 @@ function App() {
         delete next[item.id];
         return next;
       });
-      loadCollection({ quiet: true });
+      loadCollection();
     }
   }
 
   async function handleAdd(event) {
     event.preventDefault();
 
-    if (!addForm.card) {
+    if (!addForm.card || adding) {
       return;
     }
 
@@ -936,13 +961,19 @@ function App() {
         small_hit: addForm.smallHit,
       };
 
+      setAdding(true);
       const result = await addCollectionItem(payload);
 
       setAddForm(emptyAddForm());
       setQuery("");
       setSearchResults([]);
       searchInputRef.current?.focus();
-      await loadCollection();
+      // Shown right away; the totals and dashboard catch up behind it.
+      setCollection((current) => ({
+        ...current,
+        items: [result.item, ...current.items.filter((item) => item.id !== result.item.id)],
+      }));
+      loadCollection();
 
       // The backend places the card by its value, which may not be the
       // page you added it from.
@@ -963,6 +994,8 @@ function App() {
       );
     } catch (err) {
       setError(err.message);
+    } finally {
+      setAdding(false);
     }
   }
 
@@ -1006,7 +1039,13 @@ function App() {
 
     try {
       await deleteCollectionItem(item.id, quantity);
-      await loadCollection();
+      if (quantity === item.quantity) {
+        setCollection((current) => ({
+          ...current,
+          items: current.items.filter((row) => row.id !== item.id),
+        }));
+      }
+      loadCollection();
       setMessage(
         quantity === 1
           ? "Card removed from your collection."
@@ -1133,7 +1172,6 @@ function App() {
         const result = await setPriceChartingLink(psaForm.item.card.id, url);
         setPsaForm(emptyPsaForm());
         await loadCollection();
-        setDashboardVersion((version) => version + 1);
         setMessage(
           result.price_error
             ? `Link saved, but its prices couldn't be read yet: ${result.price_error}`
@@ -1439,7 +1477,9 @@ function App() {
   }
 
   // The collection table, for the main collection or the small hits.
-  function renderTable(rows) {
+  // `markSmallHits`: label the small hits (a search of the whole collection
+  // mixes them with the rest).
+  function renderTable(rows, markSmallHits = false) {
     return (
           <div
             className="collection-scroll"
@@ -1510,6 +1550,9 @@ function App() {
 
                           <span className="table-variant-row">
                             <VariantPill variant={item.card.variant} />
+                            {markSmallHits && item.small_hit && (
+                              <span className="variant-pill small-hit-pill">Small hit</span>
+                            )}
 
                             {item.variant_info?.needs_confirmation ? (
                               <button
@@ -1861,7 +1904,7 @@ function App() {
           </div>
         </div>
 
-        {!loadingCollection && regularItems.length > 0 && (
+        {!loadingCollection && collection.items.length > 0 && (
           <div className="collection-search">
             <input
               type="search"
@@ -1873,10 +1916,10 @@ function App() {
               aria-label="Search your collection"
             />
 
-            {collectionQuery.trim() && (
+            {searchingCollection && (
               <span>
                 Showing {filteredItems.length} of{" "}
-                {regularItems.length}
+                {collection.items.length}
               </span>
             )}
             <div className="mobile-sort">
@@ -1916,7 +1959,7 @@ function App() {
           <div className="empty-state">
             Loading collection…
           </div>
-        ) : regularItems.length === 0 ? (
+        ) : regularItems.length === 0 && !searchingCollection ? (
           <div className="empty-state">
             Search for a card above and add your first card.
           </div>
@@ -1950,16 +1993,17 @@ function App() {
                     ? ` · ${variantLabel(item.card.variant)}`
                     : ""}
                   {item.quantity > 1 ? ` · Qty ${item.quantity}` : ""}
+                  {searchingCollection && item.small_hit ? " · Small hit" : ""}
                 </span>
               </article>
             ))}
           </div>
         ) : (
-          renderTable(sortedItems)
+          renderTable(sortedItems, searchingCollection)
         )}
 
         {!loadingCollection &&
-          regularItems.length > 0 &&
+          searchingCollection &&
           filteredItems.length === 0 && (
             <div className="empty-state">
               No cards in your collection match "
@@ -1969,7 +2013,7 @@ function App() {
       </section>
 
       {/* Sports changes move the totals above and the chart. */}
-      <SportsCards onChange={() => loadCollection({ quiet: true })} />
+      <SportsCards onChange={() => loadCollection()} />
 
       {smallHitsMounted && (
         <div
@@ -2248,8 +2292,8 @@ function App() {
                 Cancel
               </button>
 
-              <button type="submit">
-                Add Card
+              <button type="submit" disabled={adding}>
+                {adding ? "Adding…" : "Add Card"}
               </button>
             </div>
           </form>

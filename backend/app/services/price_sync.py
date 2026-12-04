@@ -730,6 +730,7 @@ async def _rebuild_cache() -> None:
     after a sync (and the first visit after a scheduled one) is instant."""
     _progress.update(phase="finishing")
     try:
+        db.forget_old_price_history()
         await asyncio.to_thread(cache.rebuild)
     except Exception:
         logger.exception("Rebuilding the cached collection failed")

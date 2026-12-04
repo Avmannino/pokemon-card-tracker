@@ -180,6 +180,29 @@ class PriceSeries:
         return self.values[max(index, 0)]
 
 
+# Each card and grade's last PriceSeries, with the history it was built from.
+_series_cache: dict[tuple[Any, str], tuple[Any, ...]] = {}
+
+
+def price_series(
+    snapshots: list[dict[str, Any]], grade: str, card: dict[str, Any] | None
+) -> PriceSeries:
+    """PriceSeries, reused while the card's history is the same list - which
+    db.get_price_snapshots_for_cards replaces when a price is saved."""
+    card_id = (card or {}).get("id")
+    if card_id is None:
+        return PriceSeries(snapshots, grade, card)
+
+    basis = (len(snapshots), card.get("variant"), is_variant_ambiguous(card))
+    cached = _series_cache.get((card_id, grade))
+    if cached and cached[0] is snapshots and cached[1] == basis:
+        return cached[2]
+
+    series = PriceSeries(snapshots, grade, card)
+    _series_cache[(card_id, grade)] = (snapshots, basis, series)
+    return series
+
+
 @dataclass
 class Lot:
     """One collection_items row over its life: added once, then possibly
@@ -347,18 +370,53 @@ class Performance:
             [lot.added_at for lot in lots] + ([self.totals.first] if self.totals else []),
             default=None,
         )
+        self._build_value_steps()
 
-    def raw_value(self, moment: datetime, include_events_at_moment: bool = True) -> float:
-        total = self.totals.value(moment, include_events_at_moment) if self.totals else 0.0
+    def _build_value_steps(self) -> None:
+        """The lots' total value as a step function, so the chart's
+        thousands of points don't each add up every lot."""
+        changes: dict[datetime, float] = defaultdict(float)
+        # The lots with an addition or removal at each moment.
+        self._lots_at: dict[datetime, list[Lot]] = defaultdict(list)
 
         for lot in self.lots:
-            held = lot.held(moment, include_events_at_moment)
-            if held:
-                price = lot.price(moment)
-                if price is not None:
-                    total += held * price
+            moments = {lot.added_at, *(when for when, _ in lot.additions + lot.removals)}
+            for moment in moments:
+                self._lots_at[moment].append(lot)
 
-        return total
+            times = lot.series.times
+            moments.update(times[bisect.bisect_right(times, lot.added_at):])
+            if lot.entry_settled_at is not None:
+                moments.add(lot.entry_settled_at)
+
+            value = 0.0
+            for moment in sorted(moments):
+                current = lot.held(moment) * (lot.price(moment) or 0.0)
+                if current != value:
+                    changes[moment] += current - value
+                    value = current
+
+        self._step_times = sorted(changes)
+        self._step_values: list[float] = []
+        total = 0.0
+        for moment in self._step_times:
+            # Prices are whole cents; rounding keeps an emptied collection at
+            # exactly 0.
+            total = round(total + changes[moment], 4)
+            self._step_values.append(total)
+
+    def raw_value(self, moment: datetime, include_events_at_moment: bool = True) -> float:
+        index = bisect.bisect_right(self._step_times, moment) - 1
+        total = self._step_values[index] if index >= 0 else 0.0
+
+        if not include_events_at_moment:
+            for lot in self._lots_at.get(moment, ()):
+                change = lot.held(moment) - lot.held(moment, include_events_at_moment=False)
+                total -= change * (lot.price(moment) or 0.0)
+
+        if self.totals:
+            total += self.totals.value(moment, include_events_at_moment)
+        return round(total, 4)
 
     def net_flows(self, start: datetime, end: datetime) -> float:
         """Value added minus value removed in (start, end]."""
@@ -638,7 +696,7 @@ def build_lots(
 
         key = (card_id, grade)
         if key not in series_by_key:
-            series_by_key[key] = PriceSeries(snapshots_by_card.get(card_id, []), grade, card)
+            series_by_key[key] = price_series(snapshots_by_card.get(card_id, []), grade, card)
 
         lots.append(
             Lot(
@@ -821,6 +879,44 @@ def _sync_changes(
     }
 
 
+# Each card and grade's price before and after the last sync of each kind,
+# with the history it was worked out from.
+_sync_price_cache: dict[tuple[Any, ...], tuple[Any, ...]] = {}
+
+
+def _prices_around_sync(
+    history: list[dict[str, Any]],
+    grade: str,
+    card: dict[str, Any],
+    kind: Any,
+    start: datetime,
+    end: datetime,
+    now: datetime,
+) -> tuple[float | None, float | None] | None:
+    """The price from rows saved before the sync, and including the sync's;
+    None when it saved none."""
+    key = (card["id"], grade, kind)
+    basis = (len(history), card.get("variant"), is_variant_ambiguous(card), start, end)
+    cached = _sync_price_cache.get(key)
+    if cached and cached[0] is history and cached[1] == basis:
+        return cached[2]
+
+    rows = [
+        (parse_ts(row.get("created_at") or row["observed_at"]), row)
+        for row in history
+        if row.get("grade") == grade
+    ]
+    prices = None
+    if any(start <= saved <= end for saved, _ in rows):
+        prices = (
+            PriceSeries([row for saved, row in rows if saved < start], grade, card).at(now),
+            PriceSeries([row for saved, row in rows if saved <= end], grade, card).at(now),
+        )
+
+    _sync_price_cache[key] = (history, basis, prices)
+    return prices
+
+
 def _changes_in_sync(
     held: dict[tuple[str, str], list[Lot]],
     snapshots_by_card: dict[str, list[dict[str, Any]]],
@@ -842,21 +938,19 @@ def _changes_in_sync(
     start = parse_ts(sync["started_at"])
     end = parse_ts(sync["finished_at"])
 
-    def saved_at(row: dict[str, Any]) -> datetime:
-        return parse_ts(row.get("created_at") or row["observed_at"])
-
     changes = []
     for (card_id, grade), group in held.items():
         if graded is not None and (grade != "RAW") != graded:
             continue
 
-        rows = [row for row in snapshots_by_card.get(card_id, []) if row.get("grade") == grade]
-        if not any(start <= saved_at(row) <= end for row in rows):
+        card = group[0].card
+        prices = _prices_around_sync(
+            snapshots_by_card.get(card_id, []), grade, card, sync["kind"], start, end, now
+        )
+        if prices is None:
             continue
 
-        card = group[0].card
-        before = PriceSeries([row for row in rows if saved_at(row) < start], grade, card).at(now)
-        after = PriceSeries([row for row in rows if saved_at(row) <= end], grade, card).at(now)
+        before, after = prices
         if before is None or after is None or round(after - before, 2) == 0:
             continue
 
@@ -975,7 +1069,7 @@ def value_changes(
     """value_change for each of CHANGE_WINDOWS, from one price history,
     plus "ADDED" (the change since `added_at`) when it's given."""
     now = now or datetime.now(timezone.utc)
-    series = PriceSeries(snapshots, grade, card)
+    series = price_series(snapshots, grade, card)
     changes = {
         name: _change(
             series, grade, days, now, start_of_today(now) if name == "1D" else None

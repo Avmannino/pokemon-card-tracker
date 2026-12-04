@@ -3,6 +3,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   checkGradingCard,
   getGradingOpportunities,
+  getSavedGradingOpportunities,
   searchGradingChecker,
   setPriceChartingLink,
 } from "./api.js";
@@ -452,6 +453,15 @@ function GradingOpportunities({ refreshKey, onZoom }) {
 
   useEffect(() => {
     let cancelled = false;
+
+    if (!report) {
+      getSavedGradingOpportunities(cost).then((saved) => {
+        if (saved && !cancelled) {
+          setReport((current) => current || saved);
+          setCostDraft((current) => current || String(saved.grading_cost));
+        }
+      });
+    }
 
     getGradingOpportunities(cost)
       .then((result) => {

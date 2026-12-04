@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 
-import { getPortfolioDashboard } from "./api.js";
+import { getPortfolioDashboard, getSavedPortfolioDashboard } from "./api.js";
 import CardZoomModal, { useCardZoom } from "./CardZoomModal.jsx";
 import GradingOpportunities from "./GradingOpportunities.jsx";
 import { Contributors } from "./Contributors.jsx";
@@ -563,14 +563,21 @@ function Dashboard({ refreshKey, actions }) {
   useEffect(() => {
     let cancelled = false;
 
-    async function load() {
-      setLoading(true);
-      setError("");
+    // First load: what you saw last time, until the fresh one arrives.
+    if (!data) {
+      getSavedPortfolioDashboard().then((saved) => {
+        if (saved && !cancelled) {
+          setData((current) => current || saved);
+        }
+      });
+    }
 
+    async function load() {
       try {
         const result = await getPortfolioDashboard();
         if (!cancelled) {
           setData(result);
+          setError("");
         }
       } catch (err) {
         if (!cancelled) {
@@ -597,7 +604,8 @@ function Dashboard({ refreshKey, actions }) {
   const rangeData = data?.ranges?.[range];
   const points = rangeData?.points || [];
 
-  if (loading) {
+  // Later refreshes keep the dashboard on screen.
+  if (loading && !data) {
     return (
       <section className="dashboard-panel">
         <DashboardHeading actions={actions} />
@@ -607,7 +615,7 @@ function Dashboard({ refreshKey, actions }) {
     );
   }
 
-  if (error) {
+  if (error && !data) {
     return (
       <section className="dashboard-panel">
         <DashboardHeading actions={actions} />
