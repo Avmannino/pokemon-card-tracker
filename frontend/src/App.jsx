@@ -423,6 +423,17 @@ function App() {
   // What the sync buttons report, shown under them: the page's status area
   // is far below the dashboard, out of sight.
   const [syncNotice, setSyncNotice] = useState(null);
+  // The server's data version this page's data is from (undefined until the
+  // first status). Another one means something changed elsewhere - another
+  // device, a scheduled sync - and the page reloads its data.
+  const dataVersion = useRef(undefined);
+  const lastStatusCheck = useRef(0);
+  // Counts changes picked up from elsewhere, for the parts that load their
+  // own data (sports cards).
+  const [remoteChanges, setRemoteChanges] = useState(0);
+  // The page opened with last time's saved collection; fresh data is on
+  // its way.
+  const [showingSaved, setShowingSaved] = useState(false);
   // Also true when the page loads while a graded refresh is running.
   const gradedRunning =
     gradedRefreshing ||
@@ -471,6 +482,7 @@ function App() {
         if (saved && !collectionLoaded.current) {
           setCollection(saved);
           setLoadingCollection(false);
+          setShowingSaved(true);
         }
       });
     }
@@ -482,6 +494,7 @@ function App() {
       }
 
       collectionLoaded.current = true;
+      setShowingSaved(false);
       setCollection(data);
       if (!first) {
         setDashboardVersion((version) => version + 1);
@@ -513,6 +526,7 @@ function App() {
         setRefreshStatus(status);
       }
 
+      dataVersion.current = status.data_version ?? null;
       await loadCollection();
       return status;
     } finally {
@@ -522,14 +536,25 @@ function App() {
   }
 
   async function loadRefreshStatus() {
+    lastStatusCheck.current = Date.now();
+
     try {
       const status = await getRefreshStatus();
       setRefreshStatus(status);
+      const version = status.data_version ?? null;
 
       // A sync is already running (e.g. the page was reloaded mid-sync, or
       // the scheduled pull just started), so pick up its progress.
       if (status.syncing) {
         watchSync();
+      } else if (dataVersion.current === undefined) {
+        dataVersion.current = version;
+      } else if (version !== dataVersion.current && !watchingSync.current) {
+        // Changed on another device (or by a scheduled sync): reload in the
+        // background, the dashboard and sports cards with it.
+        dataVersion.current = version;
+        setRemoteChanges((count) => count + 1);
+        loadCollection();
       }
     } catch {
       // Status is informational only; the collection view still works.
@@ -539,6 +564,33 @@ function App() {
   useEffect(() => {
     loadCollection({ first: true });
     loadRefreshStatus();
+  }, []);
+
+  // Picks up changes made elsewhere without reloading the page: whenever
+  // you come back to it (switching tabs or apps, unlocking the phone), and
+  // every 30 seconds while it's on screen. Each check is one small request;
+  // the data itself only reloads when it changed.
+  useEffect(() => {
+    function check() {
+      if (
+        document.visibilityState === "visible" &&
+        Date.now() - lastStatusCheck.current > 5000
+      ) {
+        loadRefreshStatus();
+      }
+    }
+
+    const timer = setInterval(check, 30000);
+    document.addEventListener("visibilitychange", check);
+    window.addEventListener("focus", check);
+    window.addEventListener("pageshow", check);
+
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", check);
+      window.removeEventListener("focus", check);
+      window.removeEventListener("pageshow", check);
+    };
   }, []);
 
   useEffect(() => {
@@ -1840,6 +1892,7 @@ function App() {
               </small>
             )}
 
+            {showingSaved && <small>Showing your last saved values · updating…</small>}
             <small>{refreshStatusText(refreshStatus)}</small>
             <small>{gradedRefreshText(refreshStatus)}</small>
           </div>
@@ -2013,7 +2066,7 @@ function App() {
       </section>
 
       {/* Sports changes move the totals above and the chart. */}
-      <SportsCards onChange={() => loadCollection()} />
+      <SportsCards refreshKey={remoteChanges} onChange={() => loadCollection()} />
 
       {smallHitsMounted && (
         <div

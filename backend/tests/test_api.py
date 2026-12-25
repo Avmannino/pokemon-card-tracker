@@ -181,6 +181,38 @@ class ApiTestCase(unittest.TestCase):
         return card, item
 
 
+class SharedDataVersion(ApiTestCase):
+    def get_collection(self):
+        with mock.patch.object(db, "get_cards", lambda ids: {i: self.fake.cards[i] for i in ids}), \
+             mock.patch.object(db, "get_price_snapshots_for_cards", lambda ids: {
+                 i: list(reversed(self.fake.get_price_snapshots(i))) for i in ids
+             }):
+            return self.client.get("/api/collection")
+
+    def test_a_change_made_through_another_process_reaches_every_page(self):
+        self.assertEqual(self.get_collection().json()["items"], [])
+
+        # Saved straight to the database (as another backend process would):
+        # this process only learns of it from the shared version.
+        self.own_reverse_holo_gengar()
+        self.assertEqual(self.get_collection().json()["items"], [])
+        self.state.set(main.cache.VERSION_KEY, "changed elsewhere")
+
+        response = self.get_collection()
+        self.assertEqual(len(response.json()["items"]), 1)
+        self.assertEqual(response.headers["cache-control"], "no-store")
+
+    def test_a_write_gives_open_pages_a_new_version_to_notice(self):
+        card, item = self.own_reverse_holo_gengar()
+        before = self.client.get("/api/refresh-status").json()["data_version"]
+
+        self.assertEqual(self.client.patch(f"/api/collection/{item['id']}", json={"quantity": 3}).status_code, 200)
+
+        after = self.client.get("/api/refresh-status").json()["data_version"]
+        self.assertIsNotNone(after)
+        self.assertNotEqual(after, before)
+
+
 class GradedValuesEndpoint(ApiTestCase):
     def test_reads_psa_values_from_a_pricecharting_link(self):
         card, _ = self.own_reverse_holo_gengar(grade="PSA_10")

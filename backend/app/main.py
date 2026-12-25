@@ -11,6 +11,7 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse
+from starlette.concurrency import run_in_threadpool
 
 from . import cache, db, sports_api
 from .config import settings
@@ -70,10 +71,16 @@ app.add_middleware(GZipMiddleware, minimum_size=1000)
 async def clear_cache_after_changes(request: Request, call_next):
     """Any write (adding, removing, editing cards or prices) makes the cached
     collection and dashboard out of date - sports cards included, since
-    their total is part of both. Checking sports prices changes nothing."""
+    their total is part of both - here and in every open page (see
+    cache.changed). Checking sports prices changes nothing.
+
+    Reads are never kept by the browser, so every device gets the current
+    data."""
     response = await call_next(request)
     if request.method in ("POST", "PUT", "PATCH", "DELETE") and request.url.path != "/api/sports/prices":
-        cache.invalidate()
+        await run_in_threadpool(cache.changed)
+    elif request.url.path.startswith("/api/"):
+        response.headers["Cache-Control"] = "no-store"
     return response
 
 
@@ -749,7 +756,10 @@ async def set_collection_variant(
 
 @app.get("/api/refresh-status")
 def refresh_status() -> dict[str, Any]:
-    return price_sync.get_status()
+    """Sync progress and results, and the data version: open pages poll
+    this and reload when the version moves (a change from another device,
+    or a scheduled sync)."""
+    return {**price_sync.get_status(), "data_version": cache.version()}
 
 
 @app.post("/api/refresh-now", status_code=202)

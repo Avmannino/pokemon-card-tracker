@@ -53,6 +53,8 @@ async function savedResponse(path) {
 
 async function request(path, options = {}) {
   const response = await fetch(`${API_BASE_URL}${path}`, {
+    // Always the server's current data, never a copy the browser kept.
+    cache: "no-store",
     headers: {
       "Content-Type": "application/json",
       ...(options.headers || {}),

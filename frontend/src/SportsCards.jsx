@@ -375,7 +375,9 @@ function emptyAdd(card = null) {
   };
 }
 
-export default function SportsCards({ onChange }) {
+// `refreshKey` changes when the page picks up a change made elsewhere
+// (another device), and the list reloads quietly.
+export default function SportsCards({ refreshKey, onChange }) {
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
@@ -432,6 +434,12 @@ export default function SportsCards({ onChange }) {
   useEffect(() => {
     load();
   }, []);
+
+  useEffect(() => {
+    if (refreshKey) {
+      load({ quiet: true });
+    }
+  }, [refreshKey]);
 
   const items = data?.items || [];
   const usage = data?.usage;
