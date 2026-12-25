@@ -213,6 +213,43 @@ class GradingOpportunities(unittest.TestCase):
         inputs = grading.inputs_from_collection(items)
         self.assertEqual([(i["card"]["id"], i["quantity"]) for i in inputs], [("c1", 3)])
 
+    def test_gem_rate_scales_the_psa10_upside(self):
+        # 25% of 40 graded got a 10: the upside counts half (25% / 50%).
+        scarce = {**entry(raw=25, psa9=75, psa10=180), "psa_population": [0] * 7 + [10, 20, 10]}
+        result = grading.evaluate(scarce, grading_cost=30)
+        # 50 upside x 0.5 = 25, plus 30 safety and 10 data.
+        self.assertEqual(result["score"], 65)
+        self.assertEqual(result["label"], "Strong Opportunity")
+        self.assertEqual((result["gem_rate"], result["psa_graded"], result["psa10_population"]), (25.0, 40, 10))
+        self.assertIn("25% of PSA-graded copies got a 10", result["score_parts"][0]["detail"])
+
+        # 50% or more keeps full credit.
+        common = {**entry(raw=25, psa9=75, psa10=180), "psa_population": [0] * 8 + [15, 25]}
+        self.assertEqual(grading.evaluate(common, grading_cost=30)["score"], 90)
+
+    def test_too_few_graded_or_no_population_leaves_the_score_alone(self):
+        for population in (None, [0] * 8 + [9, 1]):
+            result = grading.evaluate(
+                {**entry(raw=25, psa9=75, psa10=180), "psa_population": population}, grading_cost=30
+            )
+            self.assertEqual(result["score"], 90)
+            self.assertIsNone(result["gem_rate"])
+
+    def test_population_only_from_the_page_the_card_is_linked_to(self):
+        link = "https://www.pricecharting.com/game/pokemon-evolving-skies/umbreon-vmax-215"
+
+        def snapshot(page, population):
+            return {"grade": "PSA_10", "source": price_sync.PRICE_GUIDE_SOURCE, "value": 1.0,
+                    "observed_at": at(0).isoformat(),
+                    "metadata": {"page_url": page, "psa_population": population}}
+
+        item = {"id": "i1", "ownership_grade": "RAW", "quantity": 1, "market_values": {},
+                "card": {"id": "c1", "name": "c1", "marketplace_urls": {"pricecharting_url": link + "?q=x"}}}
+        history = {"c1": [snapshot(link, [1] * 10), snapshot(link.replace("215", "95"), [2] * 10)]}
+
+        [only] = grading.inputs_from_collection([item], history)
+        self.assertEqual(only["psa_population"], [1] * 10)
+
     def test_report_puts_available_opportunities_first(self):
         report = grading.report(
             [entry(raw=10, psa9=None, psa10=None, card_id="none"),
@@ -335,15 +372,17 @@ class GradingDataRefresh(unittest.IsolatedAsyncioTestCase):
             "graded": {"id": "graded", "marketplace_urls": {"pricecharting_url": link}},
         }
         fetched, inserted = [], []
+        population = [0, 0, 0, 1, 2, 5, 10, 30, 60, 40]
 
-        async def fake_prices(url):
+        async def fake_page(url):
             fetched.append(url)
-            return {"PSA_8": 150.0, "PSA_9": 164.03, "PSA_10": 400.0}
+            return {"prices": {"PSA_8": 150.0, "PSA_9": 164.03, "PSA_10": 400.0},
+                    "psa_population": population}
 
         with mock.patch.object(price_sync.db, "get_collection_items", lambda: items), \
              mock.patch.object(price_sync.db, "get_cards", lambda ids: {i: cards[i] for i in ids}), \
              mock.patch.object(price_sync.db, "insert_price_snapshots", lambda rows: inserted.extend(rows)), \
-             mock.patch.object(pricecharting, "get_prices", fake_prices):
+             mock.patch.object(pricecharting, "get_grading_page", fake_page):
             record = price_sync._new_grading_record()
             await price_sync._pull_grading_data(record)
 
@@ -351,6 +390,7 @@ class GradingDataRefresh(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sorted(row["grade"] for row in inserted), ["PSA_10", "PSA_9"])
         self.assertEqual({row["card_id"] for row in inserted}, {"linked"})
         self.assertEqual((record["updated"], record["no_link"]), (1, 1))
+        self.assertTrue(all(row["metadata"]["psa_population"] == population for row in inserted))
 
 
 
@@ -364,6 +404,9 @@ class GradingChecker(unittest.TestCase):
       <tr><td>Grade 9</td><td class="price js-price">$55.00</td></tr>
       <tr><td>PSA 10</td><td class="price js-price">$599.50</td></tr>
     </table></div>
+    <script>
+    VGPC.pop_data = {"cgc":[0,0,0,0,0,4,4,48,55,92],"psa":[0,0,0,0,2,2,3,12,43,49]};
+    </script>
     """
 
     def test_card_page_is_checked_like_your_own_cards(self):
@@ -372,11 +415,17 @@ class GradingChecker(unittest.TestCase):
         )
         self.assertEqual((page["name"], page["set_name"]), ("Hoothoot #TG12", "Pokemon Astral Radiance"))
         self.assertEqual(page["prices"], {"RAW": 7.99, "PSA_9": 55.0, "PSA_10": 599.5})
+        self.assertEqual(page["psa_population"], [0, 0, 0, 0, 2, 2, 3, 12, 43, 49])
 
         result = grading.check_card(page, grading_cost=30)
         self.assertEqual(result["psa10_net"], 561.51)
         self.assertEqual(result["psa9_net"], 17.01)
+        self.assertEqual((result["gem_rate"], result["psa_graded"]), (44.1, 111))
         self.assertEqual(result["label"], "Excellent Opportunity")
+
+    def test_a_page_without_a_population_report(self):
+        self.assertIsNone(pricecharting.parse_population("<div id='full-prices'></div>"))
+        self.assertIsNone(pricecharting.parse_population('VGPC.pop_data = {"cgc":[1,2]};'))
 
     def test_search_results_keep_variants_apart(self):
         def row(product, path, name, price):

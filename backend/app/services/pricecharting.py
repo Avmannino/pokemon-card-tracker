@@ -4,9 +4,13 @@ Only pages you saved as a PSA value's source URL are read, one request per
 page, and only for the grade you own. Prices come from the page's "Full
 Price Guide" table. PriceCharting's Grade 8 and Grade 9 rows cover every
 grading company; its PSA 10 row is PSA only.
+
+The same page carries PSA's population report (how many copies PSA has
+graded at each grade), which Grading Opportunities turns into a gem rate.
 """
 
 import asyncio
+import json
 import re
 import time
 from urllib.parse import urlsplit, urlunsplit
@@ -105,12 +109,30 @@ def parse_prices(html: str, labels: dict[str, str] = GRADE_LABELS) -> dict[str, 
     return prices
 
 
+def parse_population(html: str) -> list[int] | None:
+    """PSA's population report from a card page: how many copies PSA has
+    graded at each grade, PSA 1 through PSA 10 (PriceCharting updates it
+    monthly, and shows it for most cards). None when the page has none."""
+    # The page's chart data: VGPC.pop_data = {"cgc":[...],"psa":[...]};
+    match = re.search(r"VGPC\.pop_data\s*=\s*(\{.*?\})\s*;", html)
+    if match is None:
+        return None
+
+    try:
+        counts = [int(count) for count in json.loads(match.group(1))["psa"]]
+    except (ValueError, TypeError, KeyError):
+        return None
+
+    return counts if len(counts) == 10 and sum(counts) > 0 else None
+
+
 def _text(fragment: str) -> str:
     return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", fragment)).strip()
 
 
 def parse_card_page(html: str, url: str) -> dict:
-    """A card page's name, set, image and raw / PSA 9 / PSA 10 prices."""
+    """A card page's name, set, image, raw / PSA 9 / PSA 10 prices and PSA
+    population."""
     heading = re.search(r'<h1[^>]*id="product_name"[^>]*>(.*?)</h1>', html, re.S)
     name_part, _, set_part = (heading.group(1) if heading else "").partition("<a")
     image = re.search(
@@ -122,6 +144,7 @@ def parse_card_page(html: str, url: str) -> dict:
         "set_name": _text("<a" + set_part) or None,
         "image_url": image.group(0) if image else None,
         "prices": parse_prices(html, CHECKER_LABELS),
+        "psa_population": parse_population(html),
     }
 
 
@@ -205,6 +228,18 @@ async def get_card(url: str) -> dict:
 
 
 async def get_prices(url: str) -> dict[str, float | None]:
+    return parse_prices(await _get_page(url))
+
+
+async def get_grading_page(url: str) -> dict:
+    """A linked raw card's page for Grading Opportunities, in one request:
+    {"prices": its PSA 8 / 9 / 10 prices, "psa_population": see
+    parse_population}."""
+    html = await _get_page(url)
+    return {"prices": parse_prices(html), "psa_population": parse_population(html)}
+
+
+async def _get_page(url: str) -> str:
     global _last_request_at
 
     wait = REQUEST_SPACING_SECONDS - (time.monotonic() - _last_request_at)
@@ -230,4 +265,4 @@ async def get_prices(url: str) -> dict[str, float | None]:
         raise PriceChartingError("Page not found. Check the saved PriceCharting URL.")
     response.raise_for_status()
 
-    return parse_prices(response.text)
+    return response.text

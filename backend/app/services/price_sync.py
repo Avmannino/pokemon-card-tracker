@@ -902,7 +902,13 @@ PRICE_GUIDE_SOURCE = "PriceCharting price guide"
 GRADING_GRADES = ("PSA_9", "PSA_10")
 
 
-def _grading_snapshot_rows(card_id: str, url: str, prices: dict[str, Any]) -> list[dict[str, Any]]:
+def _grading_snapshot_rows(card_id: str, url: str, page: dict[str, Any]) -> list[dict[str, Any]]:
+    """Snapshots for a pricecharting.get_grading_page result. The page's PSA
+    population rides along in their metadata (Grading Opportunities' gem
+    rate), so it needs no table of its own."""
+    prices = page["prices"]
+    population = page.get("psa_population")
+
     return [
         {
             "card_id": card_id,
@@ -914,6 +920,7 @@ def _grading_snapshot_rows(card_id: str, url: str, prices: dict[str, Any]) -> li
                 "provider": "PriceCharting",
                 "price_label": pricecharting.GRADE_LABELS[grade],
                 "page_url": url,
+                **({"psa_population": population} if population else {}),
             },
         }
         for grade in GRADING_GRADES
@@ -922,9 +929,10 @@ def _grading_snapshot_rows(card_id: str, url: str, prices: dict[str, Any]) -> li
 
 
 async def pull_card_grading_prices(card_id: str, url: str) -> int:
-    """One raw card's Grade 9 / PSA 10 prices from its linked PriceCharting
-    page (when you save the link). Returns how many grades had a price."""
-    rows = _grading_snapshot_rows(card_id, url, await pricecharting.get_prices(url))
+    """One raw card's Grade 9 / PSA 10 prices (and PSA population) from its
+    linked PriceCharting page (when you save the link). Returns how many
+    grades had a price."""
+    rows = _grading_snapshot_rows(card_id, url, await pricecharting.get_grading_page(url))
     db.insert_price_snapshots(rows)
     return len(rows)
 
@@ -943,7 +951,8 @@ def _new_grading_record() -> dict[str, Any]:
 async def _pull_grading_data(record: dict[str, Any]) -> None:
     """Grading Opportunities' prices: re-reads the PriceCharting page linked
     to each raw card you own (Small Hits left out - grading them doesn't
-    pay), one request per card, and saves its Grade 9 and PSA 10 prices."""
+    pay), one request per card, and saves its Grade 9 and PSA 10 prices and
+    PSA population."""
     items = [
         item
         for item in db.get_collection_items()
@@ -970,7 +979,7 @@ async def _pull_grading_data(record: dict[str, Any]) -> None:
         for index, (card, url) in enumerate(targets):
             record["attempted"] += 1
             try:
-                prices = await pricecharting.get_prices(url)
+                page = await pricecharting.get_grading_page(url)
             except pricecharting.PriceChartingBlocked as exc:
                 record["failed"] += 1
                 record["stopped_early"] = str(exc)
@@ -980,7 +989,7 @@ async def _pull_grading_data(record: dict[str, Any]) -> None:
                 record["failed"] += 1
                 _note(record, card, f"PriceCharting: {exc}")
             else:
-                found = _grading_snapshot_rows(card["id"], url, prices)
+                found = _grading_snapshot_rows(card["id"], url, page)
                 rows.extend(found)
                 if found:
                     record["updated"] += 1

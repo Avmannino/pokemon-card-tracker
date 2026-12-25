@@ -7,7 +7,7 @@ import {
   searchGradingChecker,
   setPriceChartingLink,
 } from "./api.js";
-import { cardTitle, money, variantLabel } from "./format.js";
+import { cardTitle, gemRate, money, variantLabel } from "./format.js";
 
 // Your grading cost per card, remembered on this device. Unset = the
 // backend's default (GRADING_COST, $30).
@@ -64,6 +64,7 @@ const SORTS = {
   psa10_multiple: { label: "PSA 10 multiple", value: (row) => row.psa10_multiple },
   psa10_net: { label: "PSA 10 net upside", value: (row) => row.psa10_net },
   psa9_net: { label: "PSA 9 outcome", value: (row) => row.psa9_net },
+  gem_rate: { label: "Gem rate", value: (row) => row.gem_rate },
   name: { label: "Card name", value: (row) => cardTitle(row.card).toLowerCase() },
 };
 
@@ -92,6 +93,12 @@ function zoomDetails(row) {
     variant: row.card.variant,
     grading: row,
   };
+}
+
+// "of 1,234 graded" under a gem rate (or under "—" when too few are graded
+// for one).
+function gradedCount(row) {
+  return row.psa_graded ? `of ${row.psa_graded.toLocaleString("en-US")} graded` : null;
 }
 
 function LabelPill({ row }) {
@@ -179,6 +186,9 @@ function OpportunityTable({ rows, onZoom, onEditLink, visibleRows }) {
             <th>PSA 10 premium</th>
             <th>PSA 10 net</th>
             <th>PSA 9 net</th>
+            <th title="Share of PSA-graded copies that got a PSA 10 (PSA population report, via PriceCharting)">
+              Gem rate
+            </th>
             <th>Score</th>
             <th>PriceCharting</th>
           </tr>
@@ -229,12 +239,16 @@ function OpportunityTable({ rows, onZoom, onEditLink, visibleRows }) {
                   </td>
                   <td data-label="PSA 10 net" className={tone(row.psa10_net)}>{signedMoney(row.psa10_net)}</td>
                   <td data-label="PSA 9 net" className={tone(row.psa9_net)}>{signedMoney(row.psa9_net)}</td>
+                  <td data-label="Gem rate">
+                    {gemRate(row.gem_rate)}
+                    {gradedCount(row) && <span className="grading-sub">{gradedCount(row)}</span>}
+                  </td>
                   <td data-label="Score">
                     <strong>{row.score}</strong>
                   </td>
                 </>
               ) : (
-                <td colSpan={6} className="grading-unavailable cell-wide">
+                <td colSpan={7} className="grading-unavailable cell-wide">
                   {row.unavailable_reason}
                 </td>
               )}
@@ -391,6 +405,7 @@ function GradingChecker({ gradingCost }) {
                     ["PSA 10", money(result.psa10_value), multiple(result.psa10_multiple)],
                     ["PSA 10 net", signedMoney(result.psa10_net), null, tone(result.psa10_net)],
                     ["PSA 9 net", signedMoney(result.psa9_net), null, tone(result.psa9_net)],
+                    ["Gem rate", gemRate(result.gem_rate), gradedCount(result)],
                     ["Grading cost", money(result.grading_cost), null],
                   ].map(([label, value, sub, valueTone]) => (
                     <div key={label}>
@@ -756,7 +771,8 @@ function GradingOpportunities({ refreshKey, onZoom }) {
             <p className="modal-tip">
               Paste this card's PriceCharting page, for the same set and variant
               (e.g. a Reverse Holo has its own page). Its Grade 9 and PSA 10 prices
-              are read now and then every Monday and Thursday.
+              and PSA population (for the gem rate) are read now and then every
+              Monday and Thursday.
             </p>
 
             <label>

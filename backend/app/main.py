@@ -316,7 +316,7 @@ def _build_responses() -> dict[str, Any]:
     return {
         "collection": _json_bytes(collection),
         "dashboard": _json_bytes(dashboard),
-        "grading_inputs": grading.inputs_from_collection(collection["items"]),
+        "grading_inputs": grading.inputs_from_collection(collection["items"], data["snapshots"]),
     }
 
 

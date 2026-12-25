@@ -63,6 +63,15 @@ export function percent(value) {
   return `${sign}${Number(value).toFixed(2)}%`;
 }
 
+// A gem rate: the percent of PSA-graded copies that got a PSA 10.
+export function gemRate(value) {
+  if (value === null || value === undefined) {
+    return "—";
+  }
+
+  return `${value < 10 ? value.toFixed(1) : value.toFixed(0)}%`;
+}
+
 export function cardTitle(card) {
   if (!card) {
     return "";

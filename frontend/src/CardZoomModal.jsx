@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 
-import { cardTitle, gradeLabel, money, variantLabel } from "./format.js";
+import { cardTitle, gemRate, gradeLabel, money, variantLabel } from "./format.js";
 import ItemImage, { certUrl, slabPhoto } from "./ItemImage.jsx";
 
 const CONFIDENCE_LABELS = {
@@ -117,6 +117,14 @@ function GradingOutcomes({ grading }) {
         <span>Grading cost</span>
         <strong>{money(grading.grading_cost)}</strong>
       </div>
+      {grading.gem_rate !== null && grading.gem_rate !== undefined && (
+        <div className="grading-outcomes-row">
+          <span>Gem rate</span>
+          <strong>
+            {gemRate(grading.gem_rate)} of {grading.psa_graded.toLocaleString("en-US")} PSA graded
+          </strong>
+        </div>
+      )}
 
       {grading.available ? (
         <>
