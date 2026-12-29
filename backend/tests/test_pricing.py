@@ -733,6 +733,39 @@ class GradedSalesRefresh(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(values["PSA_9"]["estimate"], 21.5)
         self.assertEqual(values["PSA_9"]["auto_source"], "recent eBay sales")
 
+    async def test_the_same_sales_again_change_nothing(self):
+        current = {**snap(17.0, "manual", hours=-48, grade="PSA_9", entry_method="pricecharting"),
+                   "card_id": "c1"}
+        found = {"PSA_9": {"value": 21.5, "sales": 4, "used": 4, "last_sale": "2026-12-20"}}
+        record, inserted, _ = await self.run_refresh([current], found)
+        self.assertEqual((record["changed"], record["unchanged"]), (1, 0))
+
+        # Refreshed again before any new sale: priced the same, saved nothing.
+        again = {**snap(21.5, "manual", grade="PSA_9"), **inserted[0]}
+        record, inserted, _ = await self.run_refresh([again], found)
+        self.assertEqual(inserted, [])
+        self.assertEqual((record["updated"], record["changed"], record["unchanged"]), (1, 0, 1))
+
+    def test_a_refresh_that_changed_nothing_keeps_the_last_changes_listed(self):
+        state = {
+            "pricecharting": {"started_at": "2026-12-29T16:06:56-05:00",
+                              "finished_at": "2026-12-29T16:07:17-05:00", "changed": 0},
+            "graded_last_change": {"started_at": "2026-12-29T10:06:50-05:00",
+                                   "finished_at": "2026-12-29T10:08:10-05:00"},
+        }
+        with mock.patch.object(price_sync, "_read_state", lambda: state):
+            [graded] = price_sync.last_finished_syncs()
+            self.assertEqual(
+                (graded["started_at"], graded["finished_at"], graded["checked_at"]),
+                ("2026-12-29T10:06:50-05:00", "2026-12-29T10:08:10-05:00", "2026-12-29T16:07:17-05:00"),
+            )
+
+            # One that changed something is listed itself.
+            state["pricecharting"]["changed"] = 2
+            [graded] = price_sync.last_finished_syncs()
+            self.assertEqual(graded["started_at"], "2026-12-29T16:06:56-05:00")
+            self.assertNotIn("checked_at", graded)
+
     async def test_a_price_you_typed_is_left_alone(self):
         typed = {**snap(17.0, "manual", grade="PSA_9"), "card_id": "c1"}
         found = {"PSA_9": {"value": 21.5, "sales": 4, "used": 4, "last_sale": "2026-12-20"}}

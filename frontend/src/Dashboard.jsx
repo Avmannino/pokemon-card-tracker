@@ -436,6 +436,13 @@ function SyncChanges({ title, syncedLabel, notYet, section, onZoom }) {
           : notYet}
       </p>
 
+      {/* A later sync of this kind that changed no price. */}
+      {section?.checked_at && (
+        <p className="sync-summary-when">
+          Checked again {formatTimestamp(section.checked_at, true)} · no new changes
+        </p>
+      )}
+
       {changes.length > 0 && (
         <p className="sync-summary-totals">
           {changes.length} {changes.length === 1 ? "card" : "cards"} changed ·{" "}

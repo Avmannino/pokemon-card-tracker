@@ -142,8 +142,15 @@ function gradedRefreshSummary(status) {
       : "No graded cards to refresh.";
   }
 
+  // Older runs only counted "updated" (re-saves at the same price included).
+  const priced =
+    run.changed === undefined
+      ? `${run.updated} of ${run.attempted} updated from recent eBay sales`
+      : `${run.changed} of ${run.attempted} got a new price from recent eBay sales` +
+        (run.unchanged ? `, ${run.unchanged} came out the same` : "");
+
   return (
-    `Graded cards: ${run.updated} of ${run.attempted} updated from recent eBay sales` +
+    `Graded cards: ${priced}` +
     (run.blended
       ? ` (${run.blended} with too few to price on their own had their new sales averaged in).`
       : ".") +

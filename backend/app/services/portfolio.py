@@ -971,6 +971,9 @@ def _changes_in_sync(
     return {
         "started_at": _iso(start),
         "finished_at": _iso(end),
+        # A later sync of this kind that changed nothing (see
+        # price_sync.last_finished_syncs).
+        "checked_at": _iso(parse_ts(sync["checked_at"])) if sync.get("checked_at") else None,
         "net_change": round(sum(change["change"] for change in changes), 2),
         "changes": changes,
     }

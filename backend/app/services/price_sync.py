@@ -193,7 +193,11 @@ def _new_pricecharting_record() -> dict[str, Any]:
     # its prices first came from).
     return {
         "attempted": 0,
+        # Priced from recent sales; of those, how many came out at a new
+        # price and how many at the one they already had.
         "updated": 0,
+        "changed": 0,
+        "unchanged": 0,
         "no_price": 0,
         "failed": 0,
         "skipped": 0,
@@ -465,22 +469,28 @@ async def _pull_graded_sales(record: dict[str, Any]) -> None:
             # twice - a price a refresh set records its newest sale.
             price = graded_sales.priced(summary, grade)
             updates = (
-                [(row["source"] if row else GRADED_SALES_SOURCE, price) for row in rows or [None]]
+                [(row, row["source"] if row else GRADED_SALES_SOURCE, price) for row in rows or [None]]
                 if price is not None
                 else [
-                    (row["source"], graded_sales.blend(
+                    (row, row["source"], graded_sales.blend(
                         float(row["value"]), (summary or {}).get(grade), (row.get("metadata") or {}).get("last_sale")
                     ))
                     for row in rows
                 ]
             )
-            updates = [(source, update) for source, update in updates if update is not None]
+            updates = [(row, source, update) for row, source, update in updates if update is not None]
             if not updates:
                 record["no_price"] += 1
                 _note(record, card, graded_sales.describe(summary, grade))
                 continue
 
-            for source, update in updates:
+            changed = False
+            for row, source, update in updates:
+                same_value = row is not None and round(float(row["value"]), 2) == round(update["value"], 2)
+                # The same sales as last time: nothing to save.
+                if same_value and (row.get("metadata") or {}).get("last_sale") == update["last_sale"]:
+                    continue
+
                 db.insert_price_snapshot(
                     card_id=card_id,
                     grade=grade,
@@ -488,7 +498,10 @@ async def _pull_graded_sales(record: dict[str, Any]) -> None:
                     value=update["value"],
                     metadata=_recent_sales_metadata(grade, update, entry_method="recent_sales"),
                 )
+                changed = changed or not same_value
+
             record["updated"] += 1
+            record["changed" if changed else "unchanged"] += 1
             if price is None:
                 record["blended"] += 1
 
@@ -895,6 +908,13 @@ async def _graded_refresh() -> None:
             record["finished_at"] = _now().isoformat()
             state = _read_state() or {}
             state["pricecharting"] = record
+            # The Last Syncs panel keeps listing this refresh's changes until
+            # another one changes a price (see last_finished_syncs).
+            if record["changed"]:
+                state["graded_last_change"] = {
+                    "started_at": record["started_at"],
+                    "finished_at": record["finished_at"],
+                }
             _write_state(state)
 
             await _rebuild_cache()
@@ -913,7 +933,11 @@ def last_finished_syncs() -> list[dict[str, Any]]:
     {"kind", "started_at", "finished_at"}: "prices" for Refresh Prices
     (which the scheduled GitHub Action also runs), "graded" for Refresh
     Graded Cards and "small_hits" for SYNC SMALL HITS. Empty before the first; a sync still running isn't
-    counted until it finishes."""
+    counted until it finishes.
+
+    A Refresh Graded Cards that changed no price (recent sales rarely move
+    within a day) doesn't replace the last one that did: that one is given
+    instead, with "checked_at" saying when the newer one finished."""
     state = _read_state() or {}
     finished = [
         {
@@ -928,6 +952,16 @@ def last_finished_syncs() -> list[dict[str, Any]]:
         )
         if record and record.get("started_at") and record.get("finished_at")
     ]
+
+    graded = state.get("pricecharting") or {}
+    last_change = state.get("graded_last_change")
+    if graded.get("finished_at") and graded.get("changed") == 0 and last_change:
+        for sync in finished:
+            if sync["kind"] == "graded" and (
+                datetime.fromisoformat(last_change["finished_at"])
+                < datetime.fromisoformat(sync["started_at"])
+            ):
+                sync.update(last_change, checked_at=graded["finished_at"])
 
     return sorted(finished, key=lambda sync: datetime.fromisoformat(sync["started_at"]))
 
