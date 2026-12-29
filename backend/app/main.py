@@ -856,7 +856,11 @@ async def recent_graded_prices(card_id: str) -> dict[str, Any]:
     grades = ("PSA_8", "PSA_9", "PSA_10")
     return {
         "source": price_sync.GRADED_SALES_SOURCE,
-        "prices": {grade: graded_sales.priced(summary, grade) for grade in grades},
+        "prices": {
+            grade: {key: value for key, value in price.items() if key != "recent"} if price else None
+            for grade in grades
+            for price in [graded_sales.priced(summary, grade)]
+        },
         "notes": {
             grade: graded_sales.describe(summary, grade)
             for grade in grades

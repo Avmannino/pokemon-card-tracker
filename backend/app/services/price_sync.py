@@ -197,6 +197,7 @@ def _new_pricecharting_record() -> dict[str, Any]:
         "no_price": 0,
         "failed": 0,
         "skipped": 0,
+        "blended": 0,
         "requests": 0,
         "stopped_early": None,
         "issues": [],
@@ -426,8 +427,8 @@ async def _pull_graded_sales(record: dict[str, Any]) -> None:
     cards = db.get_cards(list(owned))
     snapshots = db.get_price_snapshots_for_cards(list(owned))
 
-    # card id -> [(grade, sources to save under)]
-    targets: dict[str, list[tuple[str, list[str]]]] = {}
+    # card id -> [(grade, the kept-up-to-date rows it replaces)]
+    targets: dict[str, list[tuple[str, list[dict[str, Any]]]]] = {}
     for card_id, grades in owned.items():
         latest = latest_by_source(list(reversed(snapshots.get(card_id, []))))
         for grade in sorted(grades):
@@ -436,8 +437,8 @@ async def _pull_graded_sales(record: dict[str, Any]) -> None:
             if newest is not None and not is_auto_refreshed(newest):
                 record["skipped"] += 1
                 continue
-            sources = sorted({row["source"] for row in manual if is_auto_refreshed(row)})
-            targets.setdefault(card_id, []).append((grade, sources or [GRADED_SALES_SOURCE]))
+            rows = sorted((row for row in manual if is_auto_refreshed(row)), key=lambda row: row["source"])
+            targets.setdefault(card_id, []).append((grade, rows))
 
     _progress.update(phase="graded_sales", done=0, total=len(targets))
 
@@ -453,26 +454,43 @@ async def _pull_graded_sales(record: dict[str, Any]) -> None:
             break
 
         summary = found.get(card_id)
-        for grade, sources in grades:
-            price = graded_sales.priced(summary, grade)
+        for grade, rows in grades:
             if summary is None:
                 record["no_price"] += 1
                 _note(record, card, "No card number to search its sales by.")
                 continue
-            if price is None:
+
+            # Enough sales: their median. Too few: the new ones averaged into
+            # each current price (graded_sales.blend), never the same sale
+            # twice - a price a refresh set records its newest sale.
+            price = graded_sales.priced(summary, grade)
+            updates = (
+                [(row["source"] if row else GRADED_SALES_SOURCE, price) for row in rows or [None]]
+                if price is not None
+                else [
+                    (row["source"], graded_sales.blend(
+                        float(row["value"]), (summary or {}).get(grade), (row.get("metadata") or {}).get("last_sale")
+                    ))
+                    for row in rows
+                ]
+            )
+            updates = [(source, update) for source, update in updates if update is not None]
+            if not updates:
                 record["no_price"] += 1
                 _note(record, card, graded_sales.describe(summary, grade))
                 continue
 
-            for source in sources:
+            for source, update in updates:
                 db.insert_price_snapshot(
                     card_id=card_id,
                     grade=grade,
                     source=source,
-                    value=price["value"],
-                    metadata=_recent_sales_metadata(grade, price, entry_method="recent_sales"),
+                    value=update["value"],
+                    metadata=_recent_sales_metadata(grade, update, entry_method="recent_sales"),
                 )
             record["updated"] += 1
+            if price is None:
+                record["blended"] += 1
 
         _progress["done"] = index + 1
 
@@ -480,10 +498,14 @@ async def _pull_graded_sales(record: dict[str, Any]) -> None:
 def _recent_sales_metadata(grade: str, price: dict[str, Any], **extra: Any) -> dict[str, Any]:
     label = grade.replace("_", " ")
     used = price["used"]
+    sales = f"{used} {'new ' if price.get('blended') else ''}{label} sale{'s' if used != 1 else ''}"
     return {
         **extra,
         "provider": "The Card API",
-        "price_label": f"the last {used} {label} sale{'s' if used != 1 else ''}",
+        "price_label": (
+            f"the last price averaged with {sales}" if price.get("blended") else f"the last {sales}"
+        ),
+        **({"blended": True} if price.get("blended") else {}),
         "sale_count": price["sales"],
         "last_sale": price["last_sale"],
     }

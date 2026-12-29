@@ -143,8 +143,11 @@ function gradedRefreshSummary(status) {
   }
 
   return (
-    `Graded cards: ${run.updated} of ${run.attempted} updated from recent eBay sales.` +
-    (run.no_price ? ` ${run.no_price} had too few recent sales and kept their price.` : "") +
+    `Graded cards: ${run.updated} of ${run.attempted} updated from recent eBay sales` +
+    (run.blended
+      ? ` (${run.blended} with too few to price on their own had their new sales averaged in).`
+      : ".") +
+    (run.no_price ? ` ${run.no_price} had no new sales and kept their price.` : "") +
     (run.skipped ? ` ${run.skipped} you priced yourself were left alone.` : "") +
     (run.failed ? ` ${run.failed} failed.` : "") +
     (run.stopped_early ? ` ${run.stopped_early}` : "") +

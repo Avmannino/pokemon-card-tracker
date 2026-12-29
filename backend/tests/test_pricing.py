@@ -739,12 +739,35 @@ class GradedSalesRefresh(unittest.IsolatedAsyncioTestCase):
         record, inserted, searched = await self.run_refresh([typed], found)
         self.assertEqual((inserted, searched, record["skipped"]), ([], [], 1))
 
-    async def test_too_few_sales_keeps_the_old_price(self):
-        found = {"PSA_9": {"value": 400.0, "sales": 1, "used": 1, "last_sale": "2026-12-20"}}
-        record, inserted, _ = await self.run_refresh([], found)
+    async def test_too_few_sales_are_averaged_into_the_current_price(self):
+        current = {**snap(40.0, "manual", hours=-48, grade="PSA_9", entry_method="pricecharting"),
+                   "card_id": "c1"}
+        found = {"PSA_9": {"value": 60.0, "sales": 1, "used": 1, "last_sale": "2026-12-20",
+                           "recent": [{"price": 60.0, "date": "2026-12-20"}]}}
+
+        record, inserted, _ = await self.run_refresh([current], found)
+        # Your price counts as 3 sales: (40 x 3 + 60) / 4.
+        self.assertEqual([(row["source"], row["value"]) for row in inserted], [(current["source"], 45.0)])
+        self.assertEqual(inserted[0]["metadata"]["last_sale"], "2026-12-20")
+        self.assertEqual((record["updated"], record["blended"]), (1, 1))
+
+        # The next refresh doesn't count the same sale again.
+        blended = {**snap(45.0, "manual", grade="PSA_9"), **inserted[0]}
+        record, inserted, _ = await self.run_refresh([blended], found)
         self.assertEqual(inserted, [])
         self.assertEqual(record["no_price"], 1)
+
+    async def test_no_current_price_or_an_outlier_keeps_the_old_price(self):
+        found = {"PSA_9": {"value": 400.0, "sales": 1, "used": 1, "last_sale": "2026-12-20",
+                           "recent": [{"price": 400.0, "date": "2026-12-20"}]}}
+        record, inserted, _ = await self.run_refresh([], found)
+        self.assertEqual((inserted, record["no_price"]), ([], 1))
         self.assertIn("Only 1 PSA 9 sale", record["issues"][0]["problem"])
+
+        current = {**snap(40.0, "manual", hours=-48, grade="PSA_9", entry_method="pricecharting"),
+                   "card_id": "c1"}
+        record, inserted, _ = await self.run_refresh([current], found)  # 400 is 10x 40
+        self.assertEqual(inserted, [])
 
 
 if __name__ == "__main__":

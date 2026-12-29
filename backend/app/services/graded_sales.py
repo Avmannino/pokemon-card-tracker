@@ -24,8 +24,15 @@ from . import cardapi
 
 # Grades a sale can count for.
 GRADES = ("PSA_7", "PSA_8", "PSA_9", "PSA_10")
-# A grade with fewer recent sales than this isn't priced.
+# A grade with fewer recent sales than this isn't priced from them alone;
+# Refresh Graded Cards blends them into your current price instead (blend).
 MIN_SALES = 2
+# In a blend, your current price counts as this many sales: one new sale
+# moves it a quarter of the way.
+BLEND_WEIGHT = 3
+# A sale under a third or over 3x your current price is left out of a blend
+# (usually another card or variant that slipped through).
+BLEND_RANGE = 3.0
 RECENT_SALES = 10
 SALES_PER_SEARCH = 50
 
@@ -163,8 +170,10 @@ def matches(record: dict[str, Any], card: dict[str, Any]) -> bool:
 
 def summarize(records: list[dict[str, Any]], card: dict[str, Any]) -> dict[str, dict[str, Any]]:
     """Each PSA grade's price from the card's matching sales: {"PSA_10":
-    {"value", "sales", "used", "last_sale"}}. Every grade with a sale is
-    there; only those with MIN_SALES or more are priced (see priced)."""
+    {"value", "sales", "used", "last_sale", "recent"}}, "recent" being
+    the sales it came from ({"price", "date"}, newest first; never saved).
+    Every grade with a sale is there; only those with MIN_SALES or more are
+    priced (see priced)."""
     by_grade: dict[str, list[dict[str, Any]]] = {}
     seen = set()
     for record in records:
@@ -189,8 +198,42 @@ def summarize(records: list[dict[str, Any]], card: dict[str, Any]) -> dict[str, 
             "sales": len(sales),
             "used": len(recent),
             "last_sale": recent[0].get("sold_at") or recent[0].get("sale_date"),
+            "recent": [
+                {"price": record["price"], "date": _sale_day(record)} for record in recent
+            ],
         }
     return result
+
+
+def _sale_day(record: dict[str, Any]) -> str | None:
+    return (record.get("sold_at") or record.get("sale_date") or "")[:10] or None
+
+
+def blend(current: float | None, found: dict[str, Any] | None, after: str | None) -> dict[str, Any] | None:
+    """Your current price with the grade's sales since `after` (a date,
+    YYYY-MM-DD; None for all of them) averaged in, your price counting as
+    BLEND_WEIGHT sales - for a grade with too few recent sales to price on
+    their own. None when there are no new sales to add (or no price to add
+    them to), so the price stays as it is."""
+    if not current or not found:
+        return None
+
+    new = [
+        sale for sale in found.get("recent") or []
+        if sale["date"] and (after is None or sale["date"] > after[:10])
+        and current / BLEND_RANGE <= sale["price"] <= current * BLEND_RANGE
+    ]
+    if not new:
+        return None
+
+    total = current * BLEND_WEIGHT + sum(sale["price"] for sale in new)
+    return {
+        "value": round(total / (BLEND_WEIGHT + len(new)), 2),
+        "sales": len(new),
+        "used": len(new),
+        "last_sale": max(sale["date"] for sale in new),
+        "blended": True,
+    }
 
 
 def priced(summary: dict[str, Any] | None, grade: str) -> dict[str, Any] | None:
