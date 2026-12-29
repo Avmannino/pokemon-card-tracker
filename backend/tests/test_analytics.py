@@ -378,15 +378,19 @@ class GradingDataRefresh(unittest.IsolatedAsyncioTestCase):
         async def fake_population(poketrace_id):
             return {"counts": [0, 0, 0, 0, 2, 2, 3, 12, 43, 49], "total": 111, "gem_rate": 0.44}
 
+        state = {price_sync.POPULATION_KEY: dict(stored)}
+
         with mock.patch.object(price_sync.db, "get_collection_items", lambda: items), \
              mock.patch.object(price_sync.db, "get_cards", lambda ids: {i: cards[i] for i in ids}), \
              mock.patch.object(price_sync.db, "insert_price_snapshots", lambda rows: inserted.extend(rows)), \
              mock.patch.object(price_sync.graded_sales, "look_up", fake_look_up), \
+             mock.patch.object(price_sync.pokemonpricetracker, "configured", lambda: False), \
              mock.patch.object(price_sync.poketrace, "get_population", fake_population), \
-             mock.patch.object(price_sync.state_store, "get", lambda key: dict(stored)), \
-             mock.patch.object(price_sync.state_store, "set", lambda key, value: saved.update(value)):
+             mock.patch.object(price_sync.state_store, "get", lambda key: state.get(key)), \
+             mock.patch.object(price_sync.state_store, "set", lambda key, value: state.__setitem__(key, value)):
             record = price_sync._new_grading_record()
             await price_sync._pull_grading_data(record)
+        saved = state[price_sync.POPULATION_KEY]
 
         self.assertEqual(searched, ["a", "b"])
         # PSA 10 had one sale: not enough to price.
@@ -411,6 +415,129 @@ class GradingDataRefresh(unittest.IsolatedAsyncioTestCase):
              mock.patch.object(price_sync.state_store, "set", lambda key, value: None):
             await price_sync.refresh_populations([{"id": "a", "poketrace_id": "x"}], record)
         self.assertIn("1 PSA population reports wait", record["population_note"])
+
+    async def run_grading(self, cards, state, tracker_prices=None):
+        """`cards`: raw card ids; there's one graded card too. Returns the
+        tracker and Card API lookups, saved rows and the record."""
+        items = [{"id": f"i-{c}", "card_id": c, "ownership_grade": "RAW"} for c in cards]
+        items.append({"id": "i-g", "card_id": "graded", "ownership_grade": "PSA_10"})
+        catalog = {c: {"id": c, "tcgplayer_id": f"tcg-{c}"} for c in cards}
+        tracked, searched, inserted = [], [], []
+        stored = {price_sync.TRACKER_STATE_KEY: state}
+
+        async def fake_tracker(batch, reserve):
+            tracked.append((batch[0]["id"], reserve))
+            return {batch[0]["id"]: (tracker_prices or {}).get(batch[0]["id"])}, None
+
+        async def fake_card_api(batch):
+            searched.extend(card["id"] for card in batch)
+            return {card["id"]: None for card in batch}, None
+
+        async def no_populations(cards, record):
+            return None
+
+        with mock.patch.object(price_sync.db, "get_collection_items", lambda: items), \
+             mock.patch.object(price_sync.db, "get_cards", lambda ids: {i: catalog[i] for i in ids}), \
+             mock.patch.object(price_sync.db, "insert_price_snapshots", lambda rows: inserted.extend(rows)), \
+             mock.patch.object(price_sync.pokemonpricetracker, "configured", lambda: tracker_prices is not None), \
+             mock.patch.object(price_sync.pokemonpricetracker, "look_up", fake_tracker), \
+             mock.patch.object(price_sync.graded_sales, "look_up", fake_card_api), \
+             mock.patch.object(price_sync, "refresh_populations", no_populations), \
+             mock.patch.object(price_sync.state_store, "get", lambda key: stored.get(key)), \
+             mock.patch.object(price_sync.state_store, "set", lambda key, value: stored.__setitem__(key, value)):
+            record = price_sync._new_grading_record()
+            await price_sync._pull_grading_data(record)
+        return tracked, searched, inserted, record, stored[price_sync.TRACKER_STATE_KEY]
+
+    async def test_pokemonpricetracker_does_the_oldest_checked_cards_first(self):
+        now = price_sync._now()
+        state = {
+            "checked": {
+                "a": {"at": (now - timedelta(days=1)).isoformat(), "grades": []},
+                "c": {"at": (now - timedelta(days=5)).isoformat(), "grades": []},
+            },
+            "card_api_at": now.isoformat(),  # The Card API isn't due.
+        }
+        price = {"value": 24.95, "sales": 16, "used": 16, "last_sale": "2026-12-20",
+                 "confidence": "high", "method": "14day_filtered_weighted"}
+
+        with mock.patch.object(price_sync, "TRACKER_BATCH_SIZE", 2):
+            tracked, searched, inserted, record, state = await self.run_grading(
+                ["a", "b", "c"], state, tracker_prices={"b": {"PSA_9": price, "PSA_10": {**price, "value": 60.0}}}
+            )
+
+        # Never checked first, then the longest ago; the graded card's 2
+        # credits (plus the reserve) are left for Refresh Graded Cards.
+        reserve = 2 + price_sync.pokemonpricetracker.DAILY_RESERVE
+        self.assertEqual(tracked, [("b", reserve), ("c", reserve)])
+        self.assertEqual([(row["card_id"], row["grade"], row["value"]) for row in inserted],
+                         [("b", "PSA_9", 24.95), ("b", "PSA_10", 60.0)])
+        self.assertTrue(all(row["source"] == price_sync.TRACKER_GUIDE_SOURCE for row in inserted))
+        self.assertEqual(state["checked"]["b"]["grades"], ["PSA_9", "PSA_10"])
+        self.assertEqual(state["checked"]["c"]["grades"], [])
+        self.assertEqual(searched, [])
+        self.assertEqual((record["tracker_checked"], record["tracker_priced"], record["card_api_ran"]), (2, 1, False))
+
+        values = build_market_values([{**inserted[0], "observed_at": at(0).isoformat()}])
+        self.assertEqual((values["PSA_9"]["estimate"], values["PSA_9"]["method"]), (24.95, "tracker_recent_sales"))
+
+    async def test_the_card_api_fills_in_what_pokemonpricetracker_hasnt_priced_lately(self):
+        now = price_sync._now()
+        recent, old = (now - timedelta(days=1)).isoformat(), (now - timedelta(days=10)).isoformat()
+        state = {
+            "checked": {
+                "a": {"at": recent, "grades": ["PSA_9", "PSA_10"]},  # skipped
+                "b": {"at": recent, "grades": ["PSA_10"]},           # no PSA 9
+                "c": {"at": old, "grades": ["PSA_9", "PSA_10"]},     # too long ago
+            },
+            "card_api_at": (now - timedelta(days=4)).isoformat(),
+        }
+        _, searched, _, record, state = await self.run_grading(["a", "b", "c"], state)
+        self.assertEqual(searched, ["b", "c"])
+        self.assertTrue(record["card_api_ran"])
+        self.assertGreater(state["card_api_at"], (now - timedelta(minutes=1)).isoformat())
+
+        # Not due again for 3 days.
+        _, searched, _, record, _ = await self.run_grading(["a", "b", "c"], state)
+        self.assertEqual(searched, [])
+        self.assertFalse(record["card_api_ran"])
+
+
+class PsaOnlyGradedPrices(unittest.TestCase):
+    def guide(self, grade, value, hours, provider="PriceCharting", label=None):
+        return {
+            "grade": grade, "value": value, "observed_at": at(hours).isoformat(),
+            "source": {"PriceCharting": price_sync.PRICE_GUIDE_SOURCE,
+                       "The Card API": price_sync.GRADING_SALES_SOURCE,
+                       "PokemonPriceTracker": price_sync.TRACKER_GUIDE_SOURCE}[provider],
+            "metadata": {"provider": provider, "price_label": label or grade.replace("_", " ")},
+        }
+
+    def test_pricecharting_grade_9_never_prices_a_psa_9(self):
+        values = build_market_values([
+            self.guide("PSA_9", 47.0, 0, label="Grade 9"),
+            self.guide("PSA_10", 400.0, 0, label="PSA 10"),
+        ])
+        self.assertIsNone(values["PSA_9"]["estimate"])
+        [excluded] = [c for c in values["PSA_9"]["components"] if c["role"] == "excluded"]
+        self.assertIn("every grading company", excluded["reason"])
+        # Its PSA 10 is PSA only, so it still counts.
+        self.assertEqual(values["PSA_10"]["estimate"], 400.0)
+
+        # A PSA-only price is used instead.
+        values = build_market_values([
+            self.guide("PSA_9", 47.0, 1, label="Grade 9"),
+            self.guide("PSA_9", 24.95, 0, provider="The Card API"),
+        ])
+        self.assertEqual(values["PSA_9"]["estimate"], 24.95)
+
+    def test_pokemonpricetracker_is_preferred_until_it_goes_stale(self):
+        tracker = self.guide("PSA_10", 403.0, 0, provider="PokemonPriceTracker")
+        newer = self.guide("PSA_10", 475.0, 72, provider="The Card API")
+        self.assertEqual(build_market_values([newer, tracker])["PSA_10"]["estimate"], 403.0)
+
+        much_newer = self.guide("PSA_10", 475.0, 24 * 20, provider="The Card API")
+        self.assertEqual(build_market_values([much_newer, tracker])["PSA_10"]["estimate"], 475.0)
 
 
 class GradingChecker(unittest.TestCase):

@@ -529,8 +529,9 @@ function GradingOpportunities({ refreshKey, onZoom }) {
           )}
           {report && (
             <small>
-              PSA prices from recent eBay sales and gem rates from PSA's population
-              report update Mondays and Thursdays
+              PSA prices update daily, about 20 cards at a time (PokemonPriceTracker,
+              recent eBay sales for the rest), and gem rates weekly from PSA's
+              population report
               {lastRefresh
                 ? ` · last ${new Date(lastRefresh).toLocaleString("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}`
                 : ""}

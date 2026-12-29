@@ -1,18 +1,20 @@
 name: Grading Opportunities Refresh
 
-# Twice a week, refreshes Grading Opportunities for every raw card you own
-# (Small Hits left out): PSA 9 / PSA 10 prices from recent sales (The Card
-# API) and PSA population reports (PokeTrace, each at most once a week).
-# It runs in the background on the backend; page loads never wait for it.
+# Daily, refreshes Grading Opportunities for the raw cards you own (Small
+# Hits left out): PSA 9 / PSA 10 prices from PokemonPriceTracker for about
+# 20 cards a day, The Card API's recent sales every 3 days for the cards it
+# hasn't priced lately, and PSA population reports (PokeTrace, each card at
+# most once a week). It runs in the background on the backend; page loads
+# never wait for it.
 
 on:
   workflow_dispatch:
 
   schedule:
-    # Mondays and Thursdays at 8:37 PM: after PokeTrace's daily reset (7 PM
-    # Eastern, 8 PM in summer) and the 20:07 price sync, so its population
-    # lookups have most of the day's requests.
-    - cron: "37 20 * * 1,4"
+    # 8:37 PM: after the daily resets (PokemonPriceTracker at 00:00 UTC,
+    # PokeTrace at 7 PM Eastern, 8 PM in summer) and the 20:07 price sync,
+    # so its lookups have most of the day's requests.
+    - cron: "37 20 * * *"
       timezone: "America/New_York"
 
 concurrency:

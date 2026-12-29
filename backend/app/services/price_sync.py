@@ -558,11 +558,17 @@ def _recent_sales_metadata(grade: str, price: dict[str, Any], **extra: Any) -> d
 
 
 def _tracker_metadata(grade: str, price: dict[str, Any]) -> dict[str, Any]:
-    """For a PokemonPriceTracker price (pokemonpricetracker.price_for)."""
+    """For a PokemonPriceTracker price (pokemonpricetracker.price_for) of a
+    grade you own: kept up to date like a price you entered."""
+    return {"entry_method": "recent_sales", **_tracker_price_metadata(grade, price)}
+
+
+def _tracker_price_metadata(grade: str, price: dict[str, Any]) -> dict[str, Any]:
+    """For a PokemonPriceTracker price; on its own, a raw card's PSA price
+    for Grading Opportunities (valuation's "tracker_guide")."""
     label = grade.replace("_", " ")
     sales = f"{price['sales']} {label} sale{'s' if price['sales'] != 1 else ''}"
     return {
-        "entry_method": "recent_sales",
         "provider": "PokemonPriceTracker",
         "price_label": (
             f"the recent price of {sales}, {price['confidence']} confidence"
@@ -1026,6 +1032,20 @@ PRICE_GUIDE_SOURCE = "PriceCharting price guide"
 GRADING_SALES_SOURCE = "Recent PSA sales (The Card API)"
 GRADING_GRADES = ("PSA_9", "PSA_10")
 
+# Grading Opportunities' PokemonPriceTracker prices: up to this many raw
+# cards a run (the refresh runs daily), those looked up longest ago first,
+# with only the credits Refresh Graded Cards won't need.
+TRACKER_GUIDE_SOURCE = "PokemonPriceTracker recent sales"
+TRACKER_BATCH_SIZE = 20
+# Which raw cards it has looked up, and when The Card API last went
+# through them: {"checked": {card id: {"at", "grades"}}, "card_api_at"}.
+TRACKER_STATE_KEY = "grading_tracker"
+# The Card API goes through the raw cards this often ...
+CARD_API_EVERY = timedelta(days=3)
+# ... skipping those PokemonPriceTracker priced (PSA 9 and PSA 10) this
+# recently.
+TRACKER_FRESH = timedelta(days=7)
+
 # Each card's PSA population report from PokeTrace, kept in app_state:
 # {card id: {"counts", "total", "gem_rate", "updated_at", "fetched_at"}}.
 POPULATION_KEY = "psa_population"
@@ -1070,6 +1090,13 @@ async def pull_card_grading_prices(card_id: str, url: str) -> int:
 
 def _new_grading_record() -> dict[str, Any]:
     return {
+        # PokemonPriceTracker: cards looked up, how many it priced, and why
+        # it stopped partway, if it did.
+        "tracker_checked": 0,
+        "tracker_priced": 0,
+        "tracker_stopped": None,
+        # The Card API (when it ran this time).
+        "card_api_ran": False,
         "attempted": 0,
         "updated": 0,
         "failed": 0,
@@ -1098,43 +1125,122 @@ def grading_sales_rows(card_id: str, summary: dict[str, Any] | None) -> list[dic
 
 
 async def _pull_grading_data(record: dict[str, Any]) -> None:
-    """Grading Opportunities' prices: each raw card you own (Small Hits left
-    out - grading them doesn't pay) gets its PSA 9 and PSA 10 prices from
-    recent sales, one search per card, then its PSA population report
-    (refresh_populations)."""
-    items = [
-        item
-        for item in db.get_collection_items()
-        if item["ownership_grade"] == "RAW" and not item.get("small_hit")
-    ]
-    card_ids = list(dict.fromkeys(item["card_id"] for item in items))
+    """Grading Opportunities' prices for each raw card you own (Small Hits
+    left out - grading them doesn't pay), then its PSA population report
+    (refresh_populations):
+
+    - PokemonPriceTracker's PSA 9 and PSA 10, for up to TRACKER_BATCH_SIZE
+      cards a run, those looked up longest ago first (_pull_tracker_batch);
+    - every CARD_API_EVERY, recent PSA sales from The Card API, one search
+      per card, for the cards PokemonPriceTracker hasn't priced lately."""
+    items = [item for item in db.get_collection_items() if not item.get("small_hit")]
+    card_ids = list(dict.fromkeys(item["card_id"] for item in items if item["ownership_grade"] == "RAW"))
+    graded_cards = len({item["card_id"] for item in items if item["ownership_grade"] != "RAW"})
     cards = db.get_cards(card_ids)
     ordered = [cards[card_id] for card_id in card_ids if card_id in cards]
 
-    _progress.update(phase="grading", done=0, total=len(ordered))
+    state = state_store.get(TRACKER_STATE_KEY) or {}
     rows: list[dict[str, Any]] = []
 
     try:
-        for index, card in enumerate(ordered):
-            record["attempted"] += 1
-            found, stopped = await graded_sales.look_up([card])
-            if stopped:
-                record["failed"] += 1
-                record["stopped_early"] = stopped
-                break
+        await _pull_tracker_batch(ordered, graded_cards, state, rows, record)
 
-            card_rows = grading_sales_rows(card["id"], found.get(card["id"]))
-            rows.extend(card_rows)
-            if card_rows:
-                record["updated"] += 1
-            else:
-                record["no_sales"] += 1
-            _progress["done"] = index + 1
+        last = state.get("card_api_at")
+        if not last or _now() - datetime.fromisoformat(last) >= CARD_API_EVERY:
+            await _pull_card_api_grading(ordered, state, rows, record)
     finally:
         # Saved together at the end (or wherever it stopped).
         db.insert_price_snapshots(rows)
+        state_store.set(TRACKER_STATE_KEY, state)
 
     await refresh_populations(ordered, record)
+
+
+async def _pull_tracker_batch(
+    cards: list[dict[str, Any]],
+    graded_cards: int,
+    state: dict[str, Any],
+    rows: list[dict[str, Any]],
+    record: dict[str, Any],
+) -> None:
+    """PokemonPriceTracker's PSA 9 / PSA 10 for the raw cards looked up
+    longest ago (never first), adding their snapshots to `rows`. It leaves
+    the credits a Refresh Graded Cards of every graded card would use."""
+    if not pokemonpricetracker.configured():
+        return
+
+    checked = state.setdefault("checked", {})
+    due = sorted(
+        (card for card in cards if card.get("tcgplayer_id")),
+        key=lambda card: (checked.get(card["id"]) or {}).get("at") or "",
+    )[:TRACKER_BATCH_SIZE]
+    reserve = graded_cards * pokemonpricetracker.CREDITS_PER_CARD + pokemonpricetracker.DAILY_RESERVE
+
+    _progress.update(phase="grading", done=0, total=len(due))
+    for index, card in enumerate(due):
+        found, stopped = await pokemonpricetracker.look_up([card], reserve=reserve)
+        if stopped:
+            record["tracker_stopped"] = stopped
+            break
+
+        prices = found.get(card["id"]) or {}
+        priced = [grade for grade in GRADING_GRADES if grade in prices]
+        rows.extend(
+            {
+                "card_id": card["id"],
+                "grade": grade,
+                "source": TRACKER_GUIDE_SOURCE,
+                "value": prices[grade]["value"],
+                "metadata": _tracker_price_metadata(grade, prices[grade]),
+            }
+            for grade in priced
+        )
+        checked[card["id"]] = {"at": _now().isoformat(), "grades": priced}
+        record["tracker_checked"] += 1
+        record["tracker_priced"] += bool(priced)
+        _progress["done"] = index + 1
+
+
+async def _pull_card_api_grading(
+    cards: list[dict[str, Any]],
+    state: dict[str, Any],
+    rows: list[dict[str, Any]],
+    record: dict[str, Any],
+) -> None:
+    """Recent PSA sales from The Card API for the raw cards PokemonPriceTracker
+    hasn't priced (PSA 9 and PSA 10) within TRACKER_FRESH, adding their
+    snapshots to `rows`."""
+    now = _now()
+    checked = state.get("checked") or {}
+
+    def recently_priced(card):
+        seen = checked.get(card["id"]) or {}
+        return (
+            set(GRADING_GRADES) <= set(seen.get("grades") or [])
+            and now - datetime.fromisoformat(seen["at"]) < TRACKER_FRESH
+        )
+
+    todo = [card for card in cards if not recently_priced(card)]
+    record["card_api_ran"] = True
+    _progress.update(phase="grading", done=0, total=len(todo))
+
+    for index, card in enumerate(todo):
+        record["attempted"] += 1
+        found, stopped = await graded_sales.look_up([card])
+        if stopped:
+            record["failed"] += 1
+            record["stopped_early"] = stopped
+            return
+
+        card_rows = grading_sales_rows(card["id"], found.get(card["id"]))
+        rows.extend(card_rows)
+        if card_rows:
+            record["updated"] += 1
+        else:
+            record["no_sales"] += 1
+        _progress["done"] = index + 1
+
+    state["card_api_at"] = now.isoformat()
 
 
 def populations() -> dict[str, dict[str, Any]]:
@@ -1185,7 +1291,7 @@ async def refresh_populations(cards: list[dict[str, Any]], record: dict[str, Any
 
 def start_grading_refresh() -> None:
     """Refreshes Grading Opportunities' PSA prices and populations in the
-    background. Started by the twice-weekly GitHub Action
+    background. Started by the daily GitHub Action
     (.github/workflows/grading-data.yml). Raises SyncBusy if any sync is
     already running."""
     if _progress["running"] or _sync_lock.locked():

@@ -91,15 +91,18 @@ def price_for(sales: dict[str, Any], grade: str) -> dict[str, Any] | None:
     }
 
 
-async def _graded_prices(client: httpx.AsyncClient, card: dict[str, Any]) -> dict[str, dict[str, Any]] | None:
+async def _graded_prices(
+    client: httpx.AsyncClient, card: dict[str, Any], reserve: int = DAILY_RESERVE
+) -> dict[str, dict[str, Any]] | None:
     """Each PSA grade's price for `card` ({"PSA_10": price_for(...)}); None
-    when PokemonPriceTracker doesn't have the card or its printing."""
+    when PokemonPriceTracker doesn't have the card or its printing. Raises
+    OutOfCredits rather than leave fewer than `reserve` credits today."""
     global _remaining
 
     tcgplayer_id = card.get("tcgplayer_id")
     if not tcgplayer_id:
         return None
-    if _remaining is not None and _remaining < CREDITS_PER_CARD + DAILY_RESERVE:
+    if _remaining is not None and _remaining < CREDITS_PER_CARD + reserve:
         raise OutOfCredits("PokemonPriceTracker's credits for today are used up.")
 
     params = {"tcgPlayerId": tcgplayer_id, "includeEbay": "true"}
@@ -136,10 +139,12 @@ async def _graded_prices(client: httpx.AsyncClient, card: dict[str, Any]) -> dic
     return {grade: price for grade, price in prices.items() if price}
 
 
-async def look_up(cards: list[dict[str, Any]]) -> tuple[dict[str, dict[str, Any] | None], str | None]:
+async def look_up(
+    cards: list[dict[str, Any]], reserve: int = DAILY_RESERVE
+) -> tuple[dict[str, dict[str, Any] | None], str | None]:
     """Each card's PSA prices by card id (None for a card it has no prices
-    for), until the day's credits run low or a request fails. Returns them
-    and why it stopped early, if it did."""
+    for), until only `reserve` of the day's credits would be left or a
+    request fails. Returns them and why it stopped early, if it did."""
     if not configured():
         return {}, "POKEMONPRICETRACKER_API_KEY isn't set."
 
@@ -151,7 +156,7 @@ async def look_up(cards: list[dict[str, Any]]) -> tuple[dict[str, dict[str, Any]
     ) as client:
         for card in cards:
             try:
-                results[card["id"]] = await _graded_prices(client, card)
+                results[card["id"]] = await _graded_prices(client, card, reserve)
             except PriceTrackerError as exc:
                 return results, str(exc)
 

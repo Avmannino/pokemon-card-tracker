@@ -18,8 +18,10 @@ For every grade, only the newest snapshot from each source counts. Then:
 3. Graded cards (no manual entry): automated graded data is only used when
    it's a median of at least MIN_GRADED_SALES sales and can be tied to this
    exact variant. Otherwise the value is left unavailable, with the reason.
+   A PSA 8 or PSA 9 is only ever priced from PSA's own 8s and 9s.
 """
 
+from datetime import datetime, timedelta, timezone
 from statistics import median
 from typing import Any
 
@@ -137,6 +139,8 @@ def source_kind(row: dict[str, Any]) -> str:
         return "pricecharting_guide"
     if provider == "The Card API":
         return "recent_sales_guide"
+    if provider == "PokemonPriceTracker":
+        return "tracker_guide"
     return "other"
 
 
@@ -332,22 +336,72 @@ def _evaluate_generic(rows, components, empty_summary) -> dict[str, Any]:
     }
 
 
+# PriceCharting's Grade 8 and Grade 9 prices count every grading company's
+# 8s and 9s (its PSA 10 is PSA only), so they never price a PSA 8 or PSA 9.
+MIXED_COMPANY_GRADES = {"PSA_8", "PSA_9"}
+# PokemonPriceTracker's price for a raw card's grade is used over the other
+# recent-sales sources unless one of them is this much newer (it stopped
+# being refreshed for the card).
+TRACKER_STALE_AFTER = timedelta(days=14)
+
+
+def _when(row: dict[str, Any]) -> datetime:
+    try:
+        moment = datetime.fromisoformat(str(row.get("observed_at")).replace("Z", "+00:00"))
+    except ValueError:
+        return datetime.min.replace(tzinfo=timezone.utc)
+    return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
+
+
+def _preferred_guide(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    newest = max(rows, key=_when)
+    tracked = [row for row in rows if source_kind(row) == "tracker_guide"]
+    if tracked:
+        tracker = max(tracked, key=_when)
+        if _when(newest) - _when(tracker) <= TRACKER_STALE_AFTER:
+            return tracker
+    return newest
+
+
 def _evaluate_graded(rows, grade, variant_ambiguous) -> dict[str, Any]:
-    # A raw card you linked to its PriceCharting page (for Grading
-    # Opportunities): that page's price for the grade is used, as for your
-    # graded cards. It's your page for this exact card, unlike TCGGO's
-    # product-wide sales.
-    #
-    # Or, newer, the card's recent PSA sales (graded_sales, for Grading
-    # Opportunities): the newest of the two is used.
+    mixed = [
+        row for row in rows
+        if grade in MIXED_COMPANY_GRADES and source_kind(row) == "pricecharting_guide"
+    ]
+    result = _evaluate_graded_sources(
+        [row for row in rows if not any(row is other for other in mixed)], grade, variant_ambiguous
+    )
+    if mixed:
+        result["components"] = result["components"] + [
+            _component(
+                row, "pricecharting_guide", _as_float(row.get("value")), "excluded",
+                f"PriceCharting's {_meta(row).get('price_label') or 'price'} counts every "
+                f"grading company's cards, not just PSA's.",
+            )
+            for row in mixed
+        ]
+    return result
+
+
+def _evaluate_graded_sources(rows, grade, variant_ambiguous) -> dict[str, Any]:
+    # A raw card's PSA prices for Grading Opportunities, from whichever of
+    # these is newest: PokemonPriceTracker (preferred unless it's gone
+    # stale, see _preferred_guide), the card's recent PSA sales on The Card
+    # API (graded_sales), or the PriceCharting page it was linked to. Each
+    # is this exact card, unlike TCGGO's product-wide sales.
     guide_rows = [
-        row for row in rows if source_kind(row) in ("pricecharting_guide", "recent_sales_guide")
+        row for row in rows
+        if source_kind(row) in ("pricecharting_guide", "recent_sales_guide", "tracker_guide")
     ]
     if guide_rows:
-        row = max(guide_rows, key=lambda r: r.get("observed_at") or "")
+        row = _preferred_guide(guide_rows)
         kind = source_kind(row)
         value = _as_float(row.get("value"))
-        if kind == "recent_sales_guide":
+        if kind == "tracker_guide":
+            label = f"PokemonPriceTracker {grade_label(grade)}"
+            summary = f"{(_meta(row).get('price_label') or 'recent sales').capitalize()} (PokemonPriceTracker)."
+            method = "tracker_recent_sales"
+        elif kind == "recent_sales_guide":
             label = f"Recent eBay {grade_label(grade)} sales"
             summary = f"Median of {_meta(row).get('price_label') or 'recent sales'} (The Card API)."
             method = "recent_sales"

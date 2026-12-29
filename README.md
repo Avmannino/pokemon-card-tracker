@@ -459,16 +459,21 @@ moves added or took away the most dollars (price change x copies held).
 a PSA 9 would be worth over the raw card plus a grading cost ($30 by
 default; set `GRADING_COST` on the backend, or change it on the page). It
 only uses stored prices for the same card and variant, and shows "Graded
-pricing unavailable" otherwise. Its PSA 9 / PSA 10 prices come from each raw
-card's recent PSA sales (The Card API, matched as for Refresh Graded Cards),
-and its gem rate from PSA's population report via PokeTrace (free on every
-plan, one request per card, each card at most once a week). The GitHub
-Action `.github/workflows/grading-data.yml` refreshes both on Mondays and
-Thursdays at 8:37 PM Eastern, just after PokeTrace's daily reset, since its
-population requests share a 100-a-day limit with the price syncs. Small
-Hits are left out. A card with too few recent sales keeps its last price
-(PriceCharting's, from before it started refusing requests), and otherwise
-falls back to stored TCGGO prices. **Check any card** looks up any card the
+pricing unavailable" otherwise. Its PSA 9 / PSA 10 prices come from
+PokemonPriceTracker (as for Refresh Graded Cards), about 20 raw cards a day,
+those looked up longest ago first, with only the credits a Refresh Graded
+Cards of every graded card won't need. Every 3 days The Card API's recent PSA
+sales (matched as for Refresh Graded Cards) fill in the cards
+PokemonPriceTracker hasn't priced in the past week. A PSA 8 or PSA 9 is
+never priced from PriceCharting's old Grade 8 / Grade 9 prices, which count
+every grading company's cards; its PSA 10 (PSA only) still counts until a
+newer price replaces it. The gem rate comes from PSA's population report via
+PokeTrace (free on every plan, one request per card, each card at most once
+a week). The GitHub Action `.github/workflows/grading-data.yml` runs it all
+daily at 8:37 PM Eastern, just after the daily resets (PokemonPriceTracker
+at 00:00 UTC, PokeTrace at 7 PM Eastern). Small Hits are left out. A card
+with too few recent sales keeps its last price, and otherwise falls back to
+stored TCGGO prices. **Check any card** looks up any card the
 same way, from the card search. The score formula is in
 `backend/app/services/grading.py` and explained on the page. Market
 opportunity only; the actual grade depends on the card's condition.
