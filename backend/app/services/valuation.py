@@ -84,7 +84,8 @@ def is_auto_refreshed(row: dict[str, Any]) -> bool:
 def _auto_label(row: dict[str, Any]) -> str:
     meta = _meta(row)
     if meta.get("entry_method") == "recent_sales":
-        return f"Recent eBay sales: {meta.get('price_label')} (auto-updated)"
+        where = "PokemonPriceTracker" if meta.get("provider") == "PokemonPriceTracker" else "Recent eBay sales"
+        return f"{where}: {meta.get('price_label')} (auto-updated)"
     return f"PriceCharting {meta.get('price_label')} (auto-updated)"
 
 

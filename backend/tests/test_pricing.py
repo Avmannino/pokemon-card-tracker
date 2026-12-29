@@ -9,7 +9,9 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from unittest import mock
 
-from app.services import poketrace, price_sync, pricecharting, state_store, tcggo
+import httpx
+
+from app.services import pokemonpricetracker, poketrace, price_sync, pricecharting, state_store, tcggo
 from app.services.portfolio import value_change
 from app.services.valuation import build_market_values, evaluate
 
@@ -686,7 +688,9 @@ class PriceChartingPages(unittest.TestCase):
 
 
 class GradedSalesRefresh(unittest.IsolatedAsyncioTestCase):
-    async def run_refresh(self, history, found):
+    async def run_refresh(self, history, found, tracked=None, tracker_stopped=None):
+        """`tracked`: what PokemonPriceTracker has for the card (a dict of
+        grades, or "missing"); None = its key isn't set."""
         items = [
             {"id": "i1", "card_id": "c1", "ownership_grade": "PSA_9", "quantity": 1},
             {"id": "i2", "card_id": "c1", "ownership_grade": "PSA_9", "quantity": 1},
@@ -697,12 +701,24 @@ class GradedSalesRefresh(unittest.IsolatedAsyncioTestCase):
             searched.extend(card["id"] for card in cards)
             return {"c1": found}, None
 
+        async def fake_tracker(cards):
+            if tracker_stopped:
+                return {}, tracker_stopped
+            return {"c1": None if tracked == "missing" else tracked}, None
+
         patches = [
             mock.patch.object(price_sync.db, "get_collection_items", lambda: items),
             mock.patch.object(price_sync.db, "get_cards", lambda ids: {"c1": {"id": "c1"}}),
             mock.patch.object(price_sync.db, "get_price_snapshots_for_cards", lambda ids: {"c1": history}),
             mock.patch.object(price_sync.db, "insert_price_snapshot", lambda **kw: inserted.append(kw)),
             mock.patch.object(price_sync.graded_sales, "look_up", fake_look_up),
+            # Never the real PokemonPriceTracker (a key in backend/.env would
+            # otherwise spend real credits).
+            mock.patch.object(
+                price_sync.pokemonpricetracker, "configured",
+                lambda: tracked is not None or tracker_stopped is not None,
+            ),
+            mock.patch.object(price_sync.pokemonpricetracker, "look_up", fake_tracker),
         ]
         for patcher in patches:
             patcher.start()
@@ -732,6 +748,38 @@ class GradedSalesRefresh(unittest.IsolatedAsyncioTestCase):
         values = build_market_values([new, refreshed])
         self.assertEqual(values["PSA_9"]["estimate"], 21.5)
         self.assertEqual(values["PSA_9"]["auto_source"], "recent eBay sales")
+
+    async def test_pokemonpricetracker_prices_first(self):
+        current = {**snap(17.0, "manual", hours=-48, grade="PSA_9", entry_method="recent_sales"),
+                   "card_id": "c1"}
+        tracked = {"PSA_9": {"value": 21.5, "sales": 16, "used": 16, "last_sale": "2026-12-21",
+                             "confidence": "high", "method": "14day_filtered_weighted"}}
+
+        record, inserted, searched = await self.run_refresh([current], None, tracked=tracked)
+
+        self.assertEqual(searched, [])  # The Card API wasn't needed.
+        self.assertEqual([(row["source"], row["value"]) for row in inserted], [(current["source"], 21.5)])
+        meta = inserted[0]["metadata"]
+        self.assertEqual((meta["provider"], meta["entry_method"], meta["sale_count"]), ("PokemonPriceTracker", "recent_sales", 16))
+        self.assertEqual(meta["price_label"], "the recent price of 16 PSA 9 sales, high confidence")
+        self.assertEqual((record["from_tracker"], record["changed"], record["requests"]), (1, 1, 0))
+
+        values = build_market_values([{**snap(21.5, "manual", grade="PSA_9"), **inserted[0]}, current])
+        self.assertEqual(values["PSA_9"]["estimate"], 21.5)
+
+    async def test_the_card_api_prices_what_pokemonpricetracker_lacks(self):
+        current = {**snap(17.0, "manual", hours=-48, grade="PSA_9", entry_method="recent_sales"),
+                   "card_id": "c1"}
+        found = {"PSA_9": {"value": 19.0, "sales": 3, "used": 3, "last_sale": "2026-12-20"}}
+
+        for kwargs in ({"tracked": "missing"}, {"tracked": {}}, {"tracker_stopped": "Credits used up."}):
+            record, inserted, searched = await self.run_refresh([current], found, **kwargs)
+            self.assertEqual(searched, ["c1"])
+            self.assertEqual([row["value"] for row in inserted], [19.0])
+            self.assertEqual(inserted[0]["metadata"]["provider"], "The Card API")
+            self.assertEqual(record["from_tracker"], 0)
+
+        self.assertIn("Credits used up.", record["tracker_stopped"])
 
     async def test_the_same_sales_again_change_nothing(self):
         current = {**snap(17.0, "manual", hours=-48, grade="PSA_9", entry_method="pricecharting"),
@@ -801,6 +849,79 @@ class GradedSalesRefresh(unittest.IsolatedAsyncioTestCase):
                    "card_id": "c1"}
         record, inserted, _ = await self.run_refresh([current], found)  # 400 is 10x 40
         self.assertEqual(inserted, [])
+
+
+def tracker_card(printings, by_grade, by_printing=None, tcgplayer_id=157775):
+    """A PokemonPriceTracker card, trimmed to what the app reads."""
+    return {
+        "tcgPlayerId": tcgplayer_id,
+        "printingsAvailable": printings,
+        "ebay": {
+            "salesByGrade": by_grade,
+            **({"salesByPrinting": by_printing} if by_printing else {}),
+        },
+    }
+
+
+def tracker_grade(count, median, smart=None, confidence="medium", last="2026-12-21T00:00:00.000Z"):
+    return {
+        "count": count, "medianPrice": median, "lastSaleDate": last,
+        "smartMarketPrice": (
+            {"price": smart, "confidence": confidence, "method": "14day_filtered_weighted", "daysUsed": 14}
+            if smart is not None else {}
+        ),
+    }
+
+
+class PokemonPriceTrackerPrices(unittest.IsolatedAsyncioTestCase):
+    def test_recent_price_first_then_the_median(self):
+        sales = {"psa10": tracker_grade(39, 389.99, smart=403), "psa9": tracker_grade(16, 89.99)}
+        self.assertEqual(
+            pokemonpricetracker.price_for(sales, "PSA_10"),
+            {"value": 403.0, "sales": 39, "used": 39, "last_sale": "2026-12-21",
+             "confidence": "medium", "method": "14day_filtered_weighted"},
+        )
+        self.assertEqual(pokemonpricetracker.price_for(sales, "PSA_9")["value"], 89.99)
+        self.assertEqual(pokemonpricetracker.price_for(sales, "PSA_9")["method"], "median")
+        self.assertIsNone(pokemonpricetracker.price_for(sales, "PSA_8"))
+
+    def test_only_the_cards_own_printing(self):
+        holo_and_reverse = tracker_card(
+            ["Holofoil", "Reverse Holofoil"],
+            {"psa9": tracker_grade(51, 19.99)},  # both printings together
+            {"Reverse Holofoil": {"salesByGrade": {"psa9": tracker_grade(15, 18.40)}}},
+        )
+        reverse = pokemonpricetracker.sales_by_grade(holo_and_reverse, "Reverse_Holofoil")
+        self.assertEqual(reverse["psa9"]["count"], 15)
+        # The holo's sales aren't split out from the Reverse Holo's: no price.
+        self.assertIsNone(pokemonpricetracker.sales_by_grade(holo_and_reverse, "Holofoil"))
+
+        one_printing = tracker_card(["Holofoil"], {"psa10": tracker_grade(39, 389.99)})
+        self.assertEqual(pokemonpricetracker.sales_by_grade(one_printing, "Holofoil")["psa10"]["count"], 39)
+
+    async def test_lookup_by_tcgplayer_id_and_language(self):
+        requests = []
+
+        def handler(request):
+            requests.append(request)
+            card = tracker_card(["Holofoil"], {"psa10": tracker_grade(114, 35.0, smart=43.5, confidence="high")},
+                                tcgplayer_id=655865)
+            return httpx.Response(200, json={"data": [card]}, headers={"x-ratelimit-daily-remaining": "40"})
+
+        with mock.patch.object(pokemonpricetracker, "_remaining", None):
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url=pokemonpricetracker.BASE_URL) as client:
+                card = {"id": "c1", "name": "Yamper (Japanese)", "tcgplayer_id": "655865", "variant": "Holofoil"}
+                prices = await pokemonpricetracker._graded_prices(client, card)
+            self.assertEqual(pokemonpricetracker.remaining(), 40)
+
+        self.assertEqual(prices["PSA_10"]["value"], 43.5)
+        self.assertEqual(requests[0].url.params["language"], "japanese")
+        self.assertEqual(requests[0].url.params["tcgPlayerId"], "655865")
+
+    async def test_stops_before_the_daily_credits_run_out(self):
+        with mock.patch.object(pokemonpricetracker, "_remaining", pokemonpricetracker.CREDITS_PER_CARD):
+            with self.assertRaises(pokemonpricetracker.OutOfCredits):
+                await pokemonpricetracker._graded_prices(None, {"id": "c1", "tcgplayer_id": "1"})
 
 
 if __name__ == "__main__":

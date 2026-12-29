@@ -384,9 +384,19 @@ What a sync does:
   the scheduled syncs before the reset. A graded failure never affects raw
   prices that were already saved.
 
-What **Refresh Graded Cards** does: each card you own graded is searched on
-The Card API once (`CARDAPI_KEY`, the same key the sports section uses;
-free, 5,000 sale records a day). A sale counts only when its title has the
+What **Refresh Graded Cards** does: each card you own graded is looked up
+on [PokemonPriceTracker](https://www.pokemonpricetracker.com) first
+(`POKEMONPRICETRACKER_API_KEY`; free plan, 100 credits a day, 2 per card,
+personal use). It has eBay and Fanatics Collect sales by grade from about
+the last 90 days, found by the card's TCGPlayer product (Japanese cards in
+its Japanese catalog). The grade you own gets its recent weighted price, or
+the median of its sales; a card whose printing it can't tell apart from
+another (a Holo sharing a product with its Reverse Holo) isn't priced from
+it. A refresh stops asking it a few credits before the day's 100 are used.
+
+Any grade it has no price for (no key set, credits used up, card not found)
+is searched on The Card API once (`CARDAPI_KEY`, the same key the sports
+section uses; free, 5,000 sale records a day). A sale counts only when its title has the
 card's Pokémon and number (159/156 or #159, never 14/132 for a #132), its
 language and its variant (Reverse Holo, 1st Edition), and it's PSA-graded
 with a confirmed price. The grade you own gets the median of its last 10

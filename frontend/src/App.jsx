@@ -146,15 +146,21 @@ function gradedRefreshSummary(status) {
   const priced =
     run.changed === undefined
       ? `${run.updated} of ${run.attempted} updated from recent eBay sales`
-      : `${run.changed} of ${run.attempted} got a new price from recent eBay sales` +
+      : `${run.changed} of ${run.attempted} got a new price from recent sales` +
         (run.unchanged ? `, ${run.unchanged} came out the same` : "");
+  const tracker =
+    (run.from_tracker
+      ? ` PokemonPriceTracker priced ${run.from_tracker}` +
+        (run.from_tracker < run.updated ? ", The Card API the rest." : ".")
+      : "") + (run.tracker_stopped ? ` ${run.tracker_stopped}` : "");
 
   return (
     `Graded cards: ${priced}` +
     (run.blended
       ? ` (${run.blended} with too few to price on their own had their new sales averaged in).`
       : ".") +
-    (run.no_price ? ` ${run.no_price} had no new sales and kept their price.` : "") +
+    tracker +
+    (run.no_price ? ` ${run.no_price} had too few recent sales to price and kept their last price.` : "") +
     (run.skipped ? ` ${run.skipped} you priced yourself were left alone.` : "") +
     (run.failed ? ` ${run.failed} failed.` : "") +
     (run.stopped_early ? ` ${run.stopped_early}` : "") +

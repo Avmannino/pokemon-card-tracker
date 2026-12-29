@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo
 
 from .. import cache, db
 from ..config import settings
-from . import graded_sales, poketrace, pricecharting, state_store, tcggo
+from . import graded_sales, pokemonpricetracker, poketrace, pricecharting, state_store, tcggo
 from .valuation import (
     build_market_values,
     is_auto_refreshed,
@@ -198,6 +198,10 @@ def _new_pricecharting_record() -> dict[str, Any]:
         "updated": 0,
         "changed": 0,
         "unchanged": 0,
+        # Priced by PokemonPriceTracker (the rest by The Card API), and why
+        # it stopped being asked partway, if it did.
+        "from_tracker": 0,
+        "tracker_stopped": None,
         "no_price": 0,
         "failed": 0,
         "skipped": 0,
@@ -407,18 +411,21 @@ async def _pull_raw(
 
 
 # Where Refresh Graded Cards saves a price for a grade that hasn't had one
-# kept up to date before.
+# kept up to date before, by where it came from.
 GRADED_SALES_SOURCE = "Recent eBay sales (The Card API)"
+TRACKER_SOURCE = "Recent sales (PokemonPriceTracker)"
 
 
 async def _pull_graded_sales(record: dict[str, Any]) -> None:
     """Updates the PSA price of the grade you own of each graded card from
-    its recent PSA sales (graded_sales), counting results into `record`.
+    its recent PSA sales, counting results into `record`: PokemonPriceTracker
+    first (pokemonpricetracker, when its key is set and it has credits left
+    today), The Card API (graded_sales) for any grade it has no price for.
 
     A price you typed yourself is left alone; one a refresh set before (from
     PriceCharting, or recent sales) is replaced. The new value is saved under
     the same source name as the price it updates, so it replaces it rather
-    than being blended with it. One search per card covers every grade."""
+    than being blended with it. One lookup per card covers every grade."""
     items = [
         item
         for item in db.get_collection_items()
@@ -446,43 +453,60 @@ async def _pull_graded_sales(record: dict[str, Any]) -> None:
 
     _progress.update(phase="graded_sales", done=0, total=len(targets))
 
+    # Why each source stopped being asked (None while it's still in use).
+    tracker_stopped = None if pokemonpricetracker.configured() else "not set up"
+    card_api_stopped = None
+
     for index, (card_id, grades) in enumerate(targets.items()):
         card = cards.get(card_id) or {"id": card_id}
         record["attempted"] += len(grades)
-        record["requests"] += 1
 
-        found, stopped = await graded_sales.look_up([card])
-        if stopped:
-            record["failed"] += len(grades)
-            record["stopped_early"] = f"{stopped} PSA prices were left as they were."
-            break
+        tracked: dict[str, Any] = {}
+        if tracker_stopped is None:
+            found, tracker_stopped = await pokemonpricetracker.look_up([card])
+            tracked = found.get(card_id) or {}
+            if tracker_stopped:
+                record["tracker_stopped"] = f"{tracker_stopped} The Card API priced the rest."
 
-        summary = found.get(card_id)
+        summary = None
+        if card_api_stopped is None and any(grade not in tracked for grade, _ in grades):
+            record["requests"] += 1
+            found, card_api_stopped = await graded_sales.look_up([card])
+            summary = found.get(card_id)
+            if card_api_stopped:
+                record["stopped_early"] = f"{card_api_stopped} PSA prices were left as they were."
+
         for grade, rows in grades:
-            if summary is None:
+            if grade in tracked:
+                price = tracked[grade]
+                updates = [(row, row["source"] if row else TRACKER_SOURCE, price) for row in rows or [None]]
+            elif card_api_stopped:
+                record["failed"] += 1
+                continue
+            elif summary is None:
                 record["no_price"] += 1
                 _note(record, card, "No card number to search its sales by.")
                 continue
-
-            # Enough sales: their median. Too few: the new ones averaged into
-            # each current price (graded_sales.blend), never the same sale
-            # twice - a price a refresh set records its newest sale.
-            price = graded_sales.priced(summary, grade)
-            updates = (
-                [(row, row["source"] if row else GRADED_SALES_SOURCE, price) for row in rows or [None]]
-                if price is not None
-                else [
-                    (row, row["source"], graded_sales.blend(
-                        float(row["value"]), (summary or {}).get(grade), (row.get("metadata") or {}).get("last_sale")
-                    ))
-                    for row in rows
-                ]
-            )
-            updates = [(row, source, update) for row, source, update in updates if update is not None]
-            if not updates:
-                record["no_price"] += 1
-                _note(record, card, graded_sales.describe(summary, grade))
-                continue
+            else:
+                # Enough sales: their median. Too few: the new ones averaged
+                # into each current price (graded_sales.blend), never the same
+                # sale twice - a price a refresh set records its newest sale.
+                price = graded_sales.priced(summary, grade)
+                updates = (
+                    [(row, row["source"] if row else GRADED_SALES_SOURCE, price) for row in rows or [None]]
+                    if price is not None
+                    else [
+                        (row, row["source"], graded_sales.blend(
+                            float(row["value"]), (summary or {}).get(grade), (row.get("metadata") or {}).get("last_sale")
+                        ))
+                        for row in rows
+                    ]
+                )
+                updates = [(row, source, update) for row, source, update in updates if update is not None]
+                if not updates:
+                    record["no_price"] += 1
+                    _note(record, card, graded_sales.describe(summary, grade))
+                    continue
 
             changed = False
             for row, source, update in updates:
@@ -496,16 +520,25 @@ async def _pull_graded_sales(record: dict[str, Any]) -> None:
                     grade=grade,
                     source=source,
                     value=update["value"],
-                    metadata=_recent_sales_metadata(grade, update, entry_method="recent_sales"),
+                    metadata=(
+                        _tracker_metadata(grade, update)
+                        if grade in tracked
+                        else _recent_sales_metadata(grade, update, entry_method="recent_sales")
+                    ),
                 )
                 changed = changed or not same_value
 
             record["updated"] += 1
             record["changed" if changed else "unchanged"] += 1
-            if price is None:
+            if grade in tracked:
+                record["from_tracker"] += 1
+            elif price is None:
                 record["blended"] += 1
 
         _progress["done"] = index + 1
+
+        if tracker_stopped and card_api_stopped:
+            break
 
 
 def _recent_sales_metadata(grade: str, price: dict[str, Any], **extra: Any) -> dict[str, Any]:
@@ -521,6 +554,25 @@ def _recent_sales_metadata(grade: str, price: dict[str, Any], **extra: Any) -> d
         **({"blended": True} if price.get("blended") else {}),
         "sale_count": price["sales"],
         "last_sale": price["last_sale"],
+    }
+
+
+def _tracker_metadata(grade: str, price: dict[str, Any]) -> dict[str, Any]:
+    """For a PokemonPriceTracker price (pokemonpricetracker.price_for)."""
+    label = grade.replace("_", " ")
+    sales = f"{price['sales']} {label} sale{'s' if price['sales'] != 1 else ''}"
+    return {
+        "entry_method": "recent_sales",
+        "provider": "PokemonPriceTracker",
+        "price_label": (
+            f"the recent price of {sales}, {price['confidence']} confidence"
+            if price.get("confidence")
+            else f"the median of {sales}"
+        ),
+        "sale_count": price["sales"],
+        "last_sale": price["last_sale"],
+        "confidence": price.get("confidence"),
+        "price_method": price.get("method"),
     }
 
 
