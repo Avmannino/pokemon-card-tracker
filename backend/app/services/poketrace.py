@@ -30,6 +30,11 @@ from .valuation import evaluate
 
 
 BASE_URL = "https://api.poketrace.com/v1"
+# PSA population comes from v2's card detail. v2 allows fewer requests a day
+# (100) than this key's v1 (250), counted together, so it has its own quota.
+V2_URL = "https://api.poketrace.com/v2"
+# Population lookups stop with this many v2 requests left.
+POPULATION_RESERVE = 5
 
 # Free plan burst limit is 1 request / 2 seconds.
 REQUEST_SPACING_SECONDS = 2.1
@@ -63,6 +68,7 @@ TCGPLAYER_IDS_PER_REQUEST = 20
 
 _last_request_at = 0.0
 _quota: dict[str, Any] | None = None
+_v2_quota: dict[str, Any] | None = None
 
 
 class PokeTraceError(RuntimeError):
@@ -105,6 +111,28 @@ def _remember_quota(response: httpx.Response) -> None:
         pass
 
 
+def _quota_from(response: httpx.Response) -> dict[str, Any] | None:
+    try:
+        return {
+            "remaining": int(response.headers["x-ratelimit-remaining"]),
+            "limit": int(response.headers.get("x-ratelimit-limit") or 0) or None,
+            "resets_at": response.headers.get("x-ratelimit-reset"),
+        }
+    except (KeyError, ValueError):
+        return None
+
+
+def _still_current(current: dict[str, Any] | None) -> dict[str, Any] | None:
+    resets_at = (current or {}).get("resets_at")
+    if current and resets_at:
+        try:
+            if datetime.fromisoformat(str(resets_at).replace("Z", "+00:00")) <= datetime.now(timezone.utc):
+                return None
+        except ValueError:
+            pass
+    return current
+
+
 def quota() -> dict[str, Any] | None:
     """Latest known daily quota ({remaining, limit, resets_at}), or None if
     unknown or the day has since reset."""
@@ -137,12 +165,17 @@ async def _request(
     path: str,
     params: dict[str, Any] | None = None,
     reserve: int = MIN_REMAINING,
+    base: str = BASE_URL,
 ) -> dict[str, Any]:
     """One GET. Refuses (PokeTraceRateLimited) instead of sending when the
     known remaining daily quota is at or below `reserve`."""
-    global _last_request_at
+    global _last_request_at, _v2_quota
 
-    remaining = requests_remaining()
+    if base == BASE_URL:
+        remaining = requests_remaining()
+    else:
+        _v2_quota = _still_current(_v2_quota)
+        remaining = _v2_quota["remaining"] if _v2_quota else None
     if remaining is not None and remaining <= max(reserve, MIN_REMAINING):
         raise PokeTraceRateLimited(
             f"PokeTrace daily quota nearly used up ({remaining} left); "
@@ -157,12 +190,15 @@ async def _request(
 
         async with httpx.AsyncClient(timeout=20.0) as client:
             response = await client.get(
-                f"{BASE_URL}{path}",
+                f"{base}{path}",
                 headers=_headers(),
                 params=params,
             )
 
-        _remember_quota(response)
+        if base == BASE_URL:
+            _remember_quota(response)
+        else:
+            _v2_quota = _quota_from(response) or _v2_quota
 
         if response.status_code != 429:
             break
@@ -547,6 +583,37 @@ async def get_card(poketrace_id: str, reserve: int = MIN_REMAINING) -> dict[str,
         )
 
     return data
+
+
+def population_from(card: dict[str, Any]) -> dict[str, Any] | None:
+    """A v2 card's PSA population as {"counts": PSA 1-10 copies, "total",
+    "gem_rate", "updated_at"}; None when PokeTrace has no report for it.
+    Half grades (PSA 1.5) aren't in the counts."""
+    population = card.get("population") or {}
+    if not population.get("total"):
+        return None
+
+    counts = [0] * 10
+    for entry in population.get("grades") or []:
+        try:
+            grade = float(entry.get("grade"))
+        except (TypeError, ValueError):
+            continue
+        if grade.is_integer() and 1 <= grade <= 10:
+            counts[int(grade) - 1] += int(entry.get("count") or 0)
+
+    return {
+        "counts": counts,
+        "total": population.get("total"),
+        "gem_rate": population.get("gemRate"),
+        "updated_at": population.get("updatedAt"),
+    }
+
+
+async def get_population(poketrace_id: str, reserve: int = POPULATION_RESERVE) -> dict[str, Any] | None:
+    """A card's PSA population report (population_from), one v2 request."""
+    payload = await _request(f"/cards/{poketrace_id}", reserve=reserve, base=V2_URL)
+    return population_from(payload.get("data") or {})
 
 
 async def get_cards_by_tcgplayer_ids(

@@ -36,7 +36,7 @@ DEFAULT_GRADING_COST = 30.0
 #                   you entered).
 #
 # Gem rate: the share of PSA-graded copies that got a PSA 10, from PSA's
-# population report on the card's PriceCharting page. A PSA 10's upside only
+# population report (via PokeTrace). A PSA 10's upside only
 # counts as often as cards actually get one, so the upside part is scaled by
 # gem rate / 50%, capped at 1: a card that gems half the time or more keeps
 # full credit, one that almost never gems keeps almost none. Unscaled when
@@ -52,7 +52,7 @@ MIN_GRADED = 20
 SCORE_EXPLANATION = (
     "Score out of 100: up to 60 for PSA 10 net upside (full at +$150 after "
     "grading), scaled by the card's gem rate - the share of PSA-graded "
-    "copies that got a 10, from PSA's population report on PriceCharting - "
+    "copies that got a 10, from PSA's population report - "
     "with full credit at 50% or more; up to 30 for how much of the raw value "
     "plus grading cost a PSA 9 gives back; and up to 10 for how many sales "
     "the graded prices come from. Labels: Not Worth Grading when even a PSA "
@@ -114,12 +114,16 @@ def _pct(rate: float) -> str:
 def inputs_from_collection(
     items: list[dict[str, Any]],
     snapshots_by_card: dict[str, list[dict[str, Any]]] | None = None,
+    populations: dict[str, dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """One entry per raw card you own, from the serialized collection (main.
     serialize_collection_item). Several rows of the same card are one entry
-    with their quantities added up. `snapshots_by_card` (each card's price
-    history, oldest first) supplies the PSA population."""
+    with their quantities added up. `populations` (price_sync.populations,
+    from PokeTrace) supplies the PSA population; failing that, one saved from
+    the card's PriceCharting page (`snapshots_by_card`, each card's price
+    history, oldest first)."""
     snapshots_by_card = snapshots_by_card or {}
+    populations = populations or {}
     by_card: dict[str, dict[str, Any]] = {}
 
     for item in items:
@@ -148,7 +152,8 @@ def inputs_from_collection(
             "raw": _grade_value(values.get("RAW")),
             "psa9": _grade_value(values.get("PSA_9")),
             "psa10": _grade_value(values.get("PSA_10")),
-            "psa_population": _population(snapshots_by_card.get(card["id"], []), link),
+            "psa_population": (populations.get(card["id"]) or {}).get("counts")
+            or _population(snapshots_by_card.get(card["id"], []), link),
         }
 
     return list(by_card.values())
@@ -310,40 +315,44 @@ def evaluate(entry: dict[str, Any], grading_cost: float) -> dict[str, Any]:
     return result
 
 
-def check_card(page: dict[str, Any], grading_cost: float) -> dict[str, Any]:
-    """The grading outlook of any card, owned or not, from its PriceCharting
-    page (pricecharting.get_card): raw (Ungraded), PSA 9 (Grade 9) and PSA
-    10 all from that one page, so all the same card and variant. Scored and
-    labeled exactly like your own raw cards."""
-    def value(amount):
+def check_card(
+    card: dict[str, Any],
+    raw_value: float | None,
+    sales: dict[str, Any] | None,
+    population: dict[str, Any] | None,
+    grading_cost: float,
+) -> dict[str, Any]:
+    """The grading outlook of any card, owned or not: its raw price (from the
+    card search), its PSA 9 / PSA 10 prices from recent sales
+    (graded_sales.summarize) and its PSA population (poketrace.
+    population_from). Scored and labeled exactly like your own raw cards."""
+    from . import graded_sales
+
+    def grade(key):
+        price = graded_sales.priced(sales, key)
         return {
-            "value": amount,
-            "method": "pricecharting_guide",
-            "summary": "PriceCharting price guide.",
-            "as_of": None,
-            "sales": None,
+            "value": price["value"] if price else None,
+            "method": "recent_sales",
+            "summary": "Median of recent PSA sales." if price else graded_sales.describe(sales, key),
+            "as_of": price["last_sale"] if price else None,
+            "sales": price["sales"] if price else None,
         }
 
-    prices = page.get("prices") or {}
     entry = {
         "collection_item_id": None,
         "card": {
-            "id": page["url"],
-            "name": page.get("name") or "Card",
-            "card_number": None,
-            "set_name": page.get("set_name"),
-            "variant": None,
-            "rarity": None,
-            "image_url": page.get("image_url"),
+            key: card.get(key)
+            for key in ("id", "name", "card_number", "set_name", "variant", "rarity", "image_url")
         },
-        "language": "Japanese" if "japanese" in (page.get("set_name") or page["url"]).lower() else "English",
-        "pricecharting_url": page["url"],
+        "language": _language(card),
+        "pricecharting_url": None,
         "quantity": 0,
         "small_hit": False,
-        "raw": value(prices.get("RAW")),
-        "psa9": value(prices.get("PSA_9")),
-        "psa10": value(prices.get("PSA_10")),
-        "psa_population": page.get("psa_population"),
+        "raw": {"value": raw_value, "method": "poketrace", "summary": "Raw market price.",
+                "as_of": None, "sales": None},
+        "psa9": grade("PSA_9"),
+        "psa10": grade("PSA_10"),
+        "psa_population": (population or {}).get("counts"),
     }
     return evaluate(entry, grading_cost)
 

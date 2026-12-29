@@ -4,8 +4,7 @@ import {
   checkGradingCard,
   getGradingOpportunities,
   getSavedGradingOpportunities,
-  searchGradingChecker,
-  setPriceChartingLink,
+  searchCards,
 } from "./api.js";
 import { cardTitle, gemRate, money, variantLabel } from "./format.js";
 
@@ -113,30 +112,6 @@ function LabelPill({ row }) {
   );
 }
 
-function LinkCell({ row, onEditLink }) {
-  return (
-    <td
-      className="grading-link-cell cell-actions"
-      onClick={(event) => event.stopPropagation()}
-    >
-      {row.pricecharting_url ? (
-        <>
-          <a href={row.pricecharting_url} target="_blank" rel="noreferrer">
-            Linked ↗
-          </a>
-          <button type="button" className="text-button" onClick={() => onEditLink(row)}>
-            Edit
-          </button>
-        </>
-      ) : (
-        <button type="button" className="text-button" onClick={() => onEditLink(row)}>
-          Add link
-        </button>
-      )}
-    </td>
-  );
-}
-
 // On phones, where each row is a card, `visibleRows` limits how many show at
 // once; the rest scroll. The height is measured from the rendered cards,
 // since their height varies.
@@ -167,7 +142,7 @@ function useVisibleRows(scrollRef, visibleRows, rows) {
   }, [scrollRef, visibleRows, rows]);
 }
 
-function OpportunityTable({ rows, onZoom, onEditLink, visibleRows }) {
+function OpportunityTable({ rows, onZoom, visibleRows }) {
   const scrollRef = useRef(null);
   useVisibleRows(scrollRef, visibleRows, rows);
 
@@ -186,11 +161,10 @@ function OpportunityTable({ rows, onZoom, onEditLink, visibleRows }) {
             <th>PSA 10 premium</th>
             <th>PSA 10 net</th>
             <th>PSA 9 net</th>
-            <th title="Share of PSA-graded copies that got a PSA 10 (PSA population report, via PriceCharting)">
+            <th title="Share of PSA-graded copies that got a PSA 10 (PSA population report, via PokeTrace)">
               Gem rate
             </th>
             <th>Score</th>
-            <th>PriceCharting</th>
           </tr>
         </thead>
 
@@ -253,7 +227,6 @@ function OpportunityTable({ rows, onZoom, onEditLink, visibleRows }) {
                 </td>
               )}
 
-              <LinkCell row={row} onEditLink={onEditLink} />
             </tr>
           ))}
         </tbody>
@@ -262,25 +235,23 @@ function OpportunityTable({ rows, onZoom, onEditLink, visibleRows }) {
   );
 }
 
-function isPriceChartingUrl(text) {
-  return /^https?:\/\/(www\.)?pricecharting\.com\/game\//i.test(text);
-}
-
-// Look up any card - owned or not - and see its grading outlook, from its
-// PriceCharting page (raw, PSA 9 and PSA 10 all from that one page, so the
-// same card and variant). Scored exactly like your own raw cards.
+// Look up any card - owned or not - and see its grading outlook: its raw
+// price from the card search, PSA 9 / PSA 10 from recent sales of that exact
+// card and PSA's population report. Scored exactly like your own raw cards.
 function GradingChecker({ gradingCost }) {
   const [query, setQuery] = useState("");
   const [results, setResults] = useState(null);
+  const [checked, setChecked] = useState(null);
   const [result, setResult] = useState(null);
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
 
-  async function check(url) {
+  async function check(card) {
     setBusy("Checking…");
     setError("");
+    setChecked(card);
     try {
-      setResult(await checkGradingCard(url, gradingCost));
+      setResult(await checkGradingCard(card, gradingCost));
     } catch (err) {
       setError(err.message);
     } finally {
@@ -298,19 +269,14 @@ function GradingChecker({ gradingCost }) {
     setResult(null);
     setError("");
 
-    if (isPriceChartingUrl(text)) {
-      setResults(null);
-      await check(text);
-      return;
-    }
-
     setBusy("Searching…");
     try {
-      const data = await searchGradingChecker(text);
-      setResults(data.results);
+      const data = await searchCards(text);
+      const found = data.results || [];
+      setResults(found);
       setBusy("");
-      if (data.results.length === 1) {
-        await check(data.results[0].url);
+      if (found.length === 1) {
+        await check(found[0]);
       }
     } catch (err) {
       setError(err.message);
@@ -320,8 +286,8 @@ function GradingChecker({ gradingCost }) {
 
   // A new grading cost re-checks the card on screen.
   useEffect(() => {
-    if (result?.pricecharting_url) {
-      check(result.pricecharting_url);
+    if (result && checked) {
+      check(checked);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [gradingCost]);
@@ -332,7 +298,7 @@ function GradingChecker({ gradingCost }) {
         <input
           value={query}
           onChange={(event) => setQuery(event.target.value)}
-          placeholder="Card name and number, or a PriceCharting link"
+          placeholder="Card name and number, e.g. Hoothoot TG12"
           aria-label="Check a card's grading outlook"
         />
         <button type="submit" disabled={Boolean(busy)}>
@@ -351,19 +317,23 @@ function GradingChecker({ gradingCost }) {
           {results.map((card) => (
             <button
               type="button"
-              key={card.url}
+              key={card.poketrace_id}
               className="search-suggestion"
-              onClick={() => check(card.url)}
+              onClick={() => check(card)}
               disabled={Boolean(busy)}
             >
               {card.image_url ? <img src={card.image_url} alt="" /> : <span className="search-suggestion-thumb" />}
 
               <span className="search-suggestion-copy">
                 <strong>{card.name}</strong>
-                <span>{card.set_name}</span>
+                <span>
+                  {card.set_name}
+                  {card.card_number ? ` · #${card.card_number}` : ""}
+                  {variantLabel(card.variant) ? ` · ${variantLabel(card.variant)}` : ""}
+                </span>
               </span>
 
-              <span className="search-suggestion-price">{money(card.raw_price)}</span>
+              <span className="search-suggestion-price">{money(card.raw_market_estimate)}</span>
             </button>
           ))}
         </div>
@@ -377,10 +347,8 @@ function GradingChecker({ gradingCost }) {
             <div className="checker-title">
               <strong>{result.card.name}</strong>
               <span>
-                {result.card.set_name} ·{" "}
-                <a href={result.pricecharting_url} target="_blank" rel="noreferrer">
-                  PriceCharting ↗
-                </a>
+                {result.card.set_name}
+                {result.card.card_number ? ` · #${result.card.card_number}` : ""}
                 {results && results.length > 1 && (
                   <>
                     {" · "}
@@ -430,8 +398,11 @@ function GradingChecker({ gradingCost }) {
               <p className="grading-outcomes-note">{result.unavailable_reason}</p>
             )}
 
+            {result.population_note && <p className="grading-outcomes-note">{result.population_note}</p>}
+
             <p className="grading-outcomes-note">
-              Market opportunity only. Actual grade depends on card condition.
+              PSA prices are the median of recent eBay sales (last 30 days). Market opportunity
+              only. Actual grade depends on card condition.
             </p>
           </div>
         </div>
@@ -449,13 +420,6 @@ function GradingOpportunities({ refreshKey, onZoom }) {
   const [costDraft, setCostDraft] = useState("");
   const [showAll, setShowAll] = useState(false);
   const [showChecker, setShowChecker] = useState(false);
-  // The card whose PriceCharting link is being edited.
-  const [linkRow, setLinkRow] = useState(null);
-  const [linkDraft, setLinkDraft] = useState("");
-  const [linkSaving, setLinkSaving] = useState(false);
-  const [linkError, setLinkError] = useState("");
-  const [linkMessage, setLinkMessage] = useState("");
-  const [reloadKey, setReloadKey] = useState(0);
   const [sortKey, setSortKey] = useState("score");
   const [filters, setFilters] = useState({
     minPsa10: "",
@@ -491,7 +455,7 @@ function GradingOpportunities({ refreshKey, onZoom }) {
     return () => {
       cancelled = true;
     };
-  }, [refreshKey, cost, reloadKey]);
+  }, [refreshKey, cost]);
 
   useEffect(() => {
     if (!showAll) {
@@ -546,34 +510,6 @@ function GradingOpportunities({ refreshKey, onZoom }) {
     setCost(value);
   }
 
-  function editLink(row) {
-    setLinkRow(row);
-    setLinkDraft(row.pricecharting_url || "");
-    setLinkError("");
-  }
-
-  async function saveLink(url) {
-    setLinkSaving(true);
-    setLinkError("");
-
-    try {
-      const result = await setPriceChartingLink(linkRow.card.id, url);
-      setLinkMessage(
-        !result.url
-          ? `Removed the PriceCharting link for ${cardTitle(linkRow.card)}.`
-          : result.price_error
-            ? `Link saved for ${cardTitle(linkRow.card)}, but its prices couldn't be read yet: ${result.price_error}`
-            : `Link saved and PSA 9 / PSA 10 prices added for ${cardTitle(linkRow.card)}.`
-      );
-      setLinkRow(null);
-      setReloadKey((key) => key + 1);
-    } catch (err) {
-      setLinkError(err.message);
-    } finally {
-      setLinkSaving(false);
-    }
-  }
-
   const lastRefresh = report?.last_refresh?.finished_at;
   const top = rows.filter((row) => row.available).slice(0, 5);
   const setFilter = (key) => (event) =>
@@ -587,18 +523,18 @@ function GradingOpportunities({ refreshKey, onZoom }) {
           <h3>Raw cards with grading upside</h3>
           {report && (
             <small>
-              {report.available} of {report.raw_cards} raw cards have graded prices ·{" "}
-              {report.linked} linked to PriceCharting · grading cost{" "}
+              {report.available} of {report.raw_cards} raw cards have graded prices · grading cost{" "}
               {money(report.grading_cost)} per card
             </small>
           )}
           {report && (
             <small>
-              PriceCharting prices update Mondays and Thursdays
+              PSA prices from recent eBay sales and gem rates from PSA's population
+              report update Mondays and Thursdays
               {lastRefresh
                 ? ` · last ${new Date(lastRefresh).toLocaleString("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}`
                 : ""}
-              . Add links under View all.
+              .
             </small>
           )}
         </div>
@@ -631,11 +567,9 @@ function GradingOpportunities({ refreshKey, onZoom }) {
         </div>
       )}
 
-      {linkMessage && !showAll && <div className="status success">{linkMessage}</div>}
-
       {top.length > 0 && (
         <>
-          <OpportunityTable rows={top} onZoom={onZoom} onEditLink={editLink} visibleRows={2} />
+          <OpportunityTable rows={top} onZoom={onZoom} visibleRows={2} />
           {top.length > 2 && (
             <small className="sync-more grading-more">
               {top.length - 2} more · scroll the list, or View all for every card
@@ -728,12 +662,11 @@ function GradingOpportunities({ refreshKey, onZoom }) {
               ))}
             </div>
 
-            {linkMessage && <div className="status success">{linkMessage}</div>}
 
             {visible.length === 0 ? (
               <div className="empty-state small">No cards match these filters.</div>
             ) : (
-              <OpportunityTable rows={visible} onZoom={onZoom} onEditLink={editLink} />
+              <OpportunityTable rows={visible} onZoom={onZoom} />
             )}
 
             <p className="analytics-note">{report.score_explanation}</p>
@@ -741,71 +674,6 @@ function GradingOpportunities({ refreshKey, onZoom }) {
         </div>
       )}
 
-      {linkRow && (
-        <div
-          className="modal-backdrop"
-          onClick={(event) => event.target === event.currentTarget && setLinkRow(null)}
-        >
-          <form
-            className="modal"
-            onSubmit={(event) => {
-              event.preventDefault();
-              saveLink(linkDraft.trim());
-            }}
-          >
-            <div className="modal-heading">
-              <div>
-                <p className="eyebrow">PRICECHARTING LINK</p>
-                <h2>{cardTitle(linkRow.card)}</h2>
-                <span>
-                  {linkRow.card.set_name}
-                  {variantLabel(linkRow.card.variant) ? ` · ${variantLabel(linkRow.card.variant)}` : ""}
-                </span>
-              </div>
-
-              <button type="button" className="close-button" aria-label="Close" onClick={() => setLinkRow(null)}>
-                ×
-              </button>
-            </div>
-
-            <p className="modal-tip">
-              Paste this card's PriceCharting page, for the same set and variant
-              (e.g. a Reverse Holo has its own page). Its Grade 9 and PSA 10 prices
-              and PSA population (for the gem rate) are read now and then every
-              Monday and Thursday.
-            </p>
-
-            <label>
-              PriceCharting page URL
-              <input
-                type="url"
-                value={linkDraft}
-                onChange={(event) => setLinkDraft(event.target.value)}
-                placeholder="https://www.pricecharting.com/game/..."
-                autoFocus
-              />
-            </label>
-
-            {linkError && <div className="status error">{linkError}</div>}
-
-            <div className="modal-actions">
-              {linkRow.pricecharting_url && (
-                <button type="button" className="secondary-button" onClick={() => saveLink("")} disabled={linkSaving}>
-                  Remove
-                </button>
-              )}
-
-              <button type="button" className="secondary-button" onClick={() => setLinkRow(null)}>
-                Cancel
-              </button>
-
-              <button type="submit" disabled={linkSaving || !linkDraft.trim()}>
-                {linkSaving ? "Saving…" : "Save link"}
-              </button>
-            </div>
-          </form>
-        </div>
-      )}
     </section>
   );
 }

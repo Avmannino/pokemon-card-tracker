@@ -10,7 +10,7 @@ import {
   searchCards,
   setCollectionQuantity,
   setCollectionVariant,
-  setPriceChartingLink,
+  getRecentGradedPrices,
   startGradedRefresh,
   startSmallHitsSync,
   startSync,
@@ -137,12 +137,15 @@ function gradedRefreshSummary(status) {
   }
 
   if (run.attempted === 0) {
-    return "No graded cards have a PriceCharting link to refresh from.";
+    return run.skipped
+      ? "Your graded cards all have prices you entered yourself, so none were changed."
+      : "No graded cards to refresh.";
   }
 
   return (
-    `Graded cards: ${run.updated} of ${run.attempted} updated from PriceCharting.` +
-    (run.no_price ? ` ${run.no_price} had no price there.` : "") +
+    `Graded cards: ${run.updated} of ${run.attempted} updated from recent eBay sales.` +
+    (run.no_price ? ` ${run.no_price} had too few recent sales and kept their price.` : "") +
+    (run.skipped ? ` ${run.skipped} you priced yourself were left alone.` : "") +
     (run.failed ? ` ${run.failed} failed.` : "") +
     (run.stopped_early ? ` ${run.stopped_early}` : "") +
     movedText(run.moved)
@@ -330,10 +333,6 @@ function filterItems(items, query) {
   });
 }
 
-function isPriceChartingUrl(url) {
-  return /^https?:\/\/(www\.)?pricecharting\.com\/game\//i.test((url || "").trim());
-}
-
 function emptyAddForm(card = null, smallHit = false) {
   return {
     card,
@@ -460,6 +459,9 @@ function App() {
   // Collection rows whose quantity change is being saved.
   const [savingQty, setSavingQty] = useState({});
   const [savingPsa, setSavingPsa] = useState(false);
+  const [fillingPsa, setFillingPsa] = useState(false);
+  const [psaNote, setPsaNote] = useState("");
+  useEffect(() => setPsaNote(""), [psaForm.item]);
   const [variantItem, setVariantItem] = useState(null);
   const [variantChoice, setVariantChoice] = useState("");
   const [savingVariant, setSavingVariant] = useState(false);
@@ -1125,8 +1127,9 @@ function App() {
       }
 
       const status = await watchSync();
+      const run = status?.pricecharting;
       setSyncNotice({
-        tone: status?.pricecharting?.error ? "error" : "success",
+        tone: run?.error || run?.stopped_early || run?.failed ? "error" : "success",
         text: gradedRefreshSummary(status),
       });
     } catch (err) {
@@ -1192,9 +1195,47 @@ function App() {
     }
   }
 
-  // Saves the PSA values you typed, or - with a PriceCharting link and no
-  // values, or via Read from PriceCharting - reads them from that page.
-  async function handleSavePsa(event, readFromPage = false) {
+  // Fills the PSA form with the card's recent sales (median of the last 30
+  // days' PSA 8 / 9 / 10 sales); you check them and save.
+  async function fillPsaFromSales() {
+    if (!psaForm.item) {
+      return;
+    }
+
+    setFillingPsa(true);
+    setPsaNote("");
+
+    try {
+      const result = await getRecentGradedPrices(psaForm.item.card.id);
+      const value = (grade) =>
+        result.prices?.[grade] ? String(result.prices[grade].value) : "";
+      const found = ["PSA_8", "PSA_9", "PSA_10"].filter((grade) => result.prices?.[grade]);
+
+      setPsaForm((current) => ({
+        ...current,
+        ...(found.length ? { source: result.source, source_url: "" } : {}),
+        psa_8: value("PSA_8") || current.psa_8,
+        psa_9: value("PSA_9") || current.psa_9,
+        psa_10: value("PSA_10") || current.psa_10,
+      }));
+      setPsaNote(
+        [
+          ...found.map(
+            (grade) =>
+              `${gradeLabel(grade)}: median of ${result.prices[grade].used} recent sales`
+          ),
+          ...Object.values(result.notes || {}),
+        ].join(" · ")
+      );
+    } catch (err) {
+      setPsaNote(err.message);
+    } finally {
+      setFillingPsa(false);
+    }
+  }
+
+  // Saves the PSA values you typed (or filled in from recent sales).
+  async function handleSavePsa(event) {
     event.preventDefault();
 
     if (!psaForm.item) {
@@ -1208,50 +1249,28 @@ function App() {
       value === "" ? null : Number(value);
     const url = psaForm.source_url.trim();
     const typed = [psaForm.psa_8, psaForm.psa_9, psaForm.psa_10].some((value) => value !== "");
-    const readPage = readFromPage || (!typed && isPriceChartingUrl(url));
 
-    if (!typed && !readPage) {
-      setError("Enter at least one PSA value, or paste a PriceCharting card link to read them.");
+    if (!typed) {
+      setError("Enter at least one PSA value, or use Fill from recent sales.");
       return;
     }
 
     setSavingPsa(true);
 
     try {
-      if (readPage && psaForm.item.ownership_grade === "RAW") {
-        // A raw card's page is its Grading Opportunities link, kept up to
-        // date twice a week.
-        const result = await setPriceChartingLink(psaForm.item.card.id, url);
-        setPsaForm(emptyPsaForm());
-        await loadCollection();
-        setMessage(
-          result.price_error
-            ? `Link saved, but its prices couldn't be read yet: ${result.price_error}`
-            : "Linked to PriceCharting. Its PSA 9 and PSA 10 prices now feed Grading Opportunities."
-        );
-        return;
-      }
-
-      const result = await saveGradedValues(psaForm.item.card.id, {
+      await saveGradedValues(psaForm.item.card.id, {
         source: psaForm.source.trim(),
         source_url: url || null,
-        psa_8: readPage ? null : toNumberOrNull(psaForm.psa_8),
-        psa_9: readPage ? null : toNumberOrNull(psaForm.psa_9),
-        psa_10: readPage ? null : toNumberOrNull(psaForm.psa_10),
-        read_from_page: readPage,
+        psa_8: toNumberOrNull(psaForm.psa_8),
+        psa_9: toNumberOrNull(psaForm.psa_9),
+        psa_10: toNumberOrNull(psaForm.psa_10),
+        read_from_page: false,
       });
 
       setPsaForm(emptyPsaForm());
+      setPsaNote("");
       await loadCollection();
-
-      const read = Object.entries(result.values || {})
-        .map(([grade, value]) => `${gradeLabel(grade)} ${money(value)}`)
-        .join(" · ");
-      setMessage(
-        result.read_from_page
-          ? `Read from PriceCharting: ${read}.`
-          : "PSA market values saved."
-      );
+      setMessage("PSA market values saved.");
     } catch (err) {
       setError(err.message);
     } finally {
@@ -1681,6 +1700,13 @@ function App() {
                               {item.market_values[item.ownership_grade].auto_source ||
                                 "Manual"}
                             </a>
+                          ) : item.market_values[item.ownership_grade].auto_source ? (
+                            <span
+                              className="manual-source-link"
+                              title="Kept up to date by Refresh Graded Cards"
+                            >
+                              {item.market_values[item.ownership_grade].auto_source}
+                            </span>
                           ) : (
                             <span
                               className="manual-source-link"
@@ -2370,11 +2396,12 @@ function App() {
                 </h2>
 
                 <span>
-                  Paste the card's PriceCharting link and press
-                  Read from PriceCharting, or type values you
-                  checked yourself. With a PriceCharting link,
-                  Refresh Graded Cards keeps the grade you own
-                  updated.
+                  Type values you checked yourself, or press Fill
+                  from recent sales to start from the median of
+                  this card's recent eBay PSA sales. Prices you
+                  type stay as they are; ones filled from sales
+                  are kept up to date by Refresh Graded Cards
+                  only if a refresh set them.
                 </span>
               </div>
 
@@ -2467,6 +2494,8 @@ function App() {
               ))}
             </div>
 
+            {psaNote && <div className="modal-tip">{psaNote}</div>}
+
             <div className="modal-tip">
               Recommended starting point: on the exact
               PSA CardFacts page for the card, use the{" "}
@@ -2489,11 +2518,11 @@ function App() {
               <button
                 type="button"
                 className="secondary-button"
-                onClick={(event) => handleSavePsa(event, true)}
-                disabled={savingPsa || !isPriceChartingUrl(psaForm.source_url)}
-                title="Reads the PSA 8, 9 and 10 prices from the PriceCharting page"
+                onClick={fillPsaFromSales}
+                disabled={savingPsa || fillingPsa}
+                title="Fills PSA 8, 9 and 10 with the median of this card's recent eBay sales"
               >
-                {savingPsa ? "Reading…" : "Read from PriceCharting"}
+                {fillingPsa ? "Looking up…" : "Fill from recent sales"}
               </button>
 
               <button type="submit" disabled={savingPsa}>

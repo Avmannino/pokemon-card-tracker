@@ -67,6 +67,18 @@ SportsVersion = Annotated[str, StringConstraints(min_length=1, max_length=40)]
 CARDSIGHT_ID = r"^[0-9a-fA-F-]{36}$"
 
 
+class GradingCheckRequest(BaseModel):
+    # A card from the card search (poketrace.normalize_card), owned or not.
+    poketrace_id: str = Field(min_length=1, max_length=100)
+    name: str = Field(min_length=1, max_length=200)
+    card_number: str | None = Field(default=None, max_length=40)
+    set_name: str | None = Field(default=None, max_length=200)
+    variant: str | None = Field(default=None, max_length=60)
+    rarity: str | None = Field(default=None, max_length=100)
+    image_url: str | None = Field(default=None, max_length=500)
+    raw_value: float | None = Field(default=None, ge=0)
+
+
 class SportsCardRef(BaseModel):
     # A card from the sports search (cardsight.normalize_card).
     cardsight_id: str = Field(pattern=CARDSIGHT_ID)

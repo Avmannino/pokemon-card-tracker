@@ -9,9 +9,10 @@ from zoneinfo import ZoneInfo
 
 from .. import cache, db
 from ..config import settings
-from . import poketrace, pricecharting, state_store, tcggo
+from . import graded_sales, poketrace, pricecharting, state_store, tcggo
 from .valuation import (
     build_market_values,
+    is_auto_refreshed,
     is_manual_entry,
     is_variant_ambiguous,
     latest_by_source,
@@ -188,11 +189,14 @@ def _new_graded_record() -> dict[str, Any]:
 
 
 def _new_pricecharting_record() -> dict[str, Any]:
+    # Refresh Graded Cards' results (state "pricecharting", named for where
+    # its prices first came from).
     return {
         "attempted": 0,
         "updated": 0,
         "no_price": 0,
         "failed": 0,
+        "skipped": 0,
         "requests": 0,
         "stopped_early": None,
         "issues": [],
@@ -397,18 +401,23 @@ async def _pull_raw(
     return siblings_by_card
 
 
-async def _pull_pricecharting(record: dict[str, Any]) -> None:
-    """Re-reads your PSA prices from the PriceCharting pages you linked them
-    to, counting results into `record`. Only the grade you own is updated,
-    and each page is requested once even if it prices several of your rows.
+# Where Refresh Graded Cards saves a price for a grade that hasn't had one
+# kept up to date before.
+GRADED_SALES_SOURCE = "Recent eBay sales (The Card API)"
 
-    The new value is saved under the same source name and URL as the price
-    it updates, so it replaces it rather than being blended with it."""
+
+async def _pull_graded_sales(record: dict[str, Any]) -> None:
+    """Updates the PSA price of the grade you own of each graded card from
+    its recent PSA sales (graded_sales), counting results into `record`.
+
+    A price you typed yourself is left alone; one a refresh set before (from
+    PriceCharting, or recent sales) is replaced. The new value is saved under
+    the same source name as the price it updates, so it replaces it rather
+    than being blended with it. One search per card covers every grade."""
     items = [
         item
         for item in db.get_collection_items()
-        if item["ownership_grade"] in pricecharting.GRADE_LABELS
-        and not item.get("small_hit")
+        if item["ownership_grade"] in graded_sales.GRADES and not item.get("small_hit")
     ]
     owned: dict[str, set[str]] = {}
     for item in items:
@@ -417,62 +426,67 @@ async def _pull_pricecharting(record: dict[str, Any]) -> None:
     cards = db.get_cards(list(owned))
     snapshots = db.get_price_snapshots_for_cards(list(owned))
 
-    # page URL -> the (card, grade, newest row of that source) it prices
-    targets: dict[str, list[tuple[dict[str, Any], str, dict[str, Any]]]] = {}
+    # card id -> [(grade, sources to save under)]
+    targets: dict[str, list[tuple[str, list[str]]]] = {}
     for card_id, grades in owned.items():
-        newest_first = list(reversed(snapshots.get(card_id, [])))
+        latest = latest_by_source(list(reversed(snapshots.get(card_id, []))))
+        for grade in sorted(grades):
+            manual = [row for (row_grade, _), row in latest.items() if row_grade == grade and is_manual_entry(row)]
+            newest = max(manual, key=lambda row: row.get("observed_at") or "", default=None)
+            if newest is not None and not is_auto_refreshed(newest):
+                record["skipped"] += 1
+                continue
+            sources = sorted({row["source"] for row in manual if is_auto_refreshed(row)})
+            targets.setdefault(card_id, []).append((grade, sources or [GRADED_SALES_SOURCE]))
 
-        for (grade, _), row in latest_by_source(newest_first).items():
-            url = pricecharting.page_url(row.get("source_url"))
-            if grade in grades and url and is_manual_entry(row):
-                card = cards.get(card_id) or {"id": card_id}
-                targets.setdefault(url, []).append((card, grade, row))
+    _progress.update(phase="graded_sales", done=0, total=len(targets))
 
-    _progress.update(phase="pricecharting", done=0, total=len(targets))
-
-    for index, (url, entries) in enumerate(targets.items()):
-        record["attempted"] += len(entries)
+    for index, (card_id, grades) in enumerate(targets.items()):
+        card = cards.get(card_id) or {"id": card_id}
+        record["attempted"] += len(grades)
         record["requests"] += 1
 
-        try:
-            prices = await pricecharting.get_prices(url)
-        except pricecharting.PriceChartingBlocked as exc:
-            record["failed"] += len(entries)
-            record["stopped_early"] = str(exc)
+        found, stopped = await graded_sales.look_up([card])
+        if stopped:
+            record["failed"] += len(grades)
+            record["stopped_early"] = f"{stopped} PSA prices were left as they were."
             break
-        except Exception as exc:
-            logger.exception("PriceCharting lookup failed for %s", url)
-            record["failed"] += len(entries)
-            for card, _, _ in entries:
-                _note(record, card, f"PriceCharting: {exc}")
-            _progress["done"] = index + 1
-            continue
 
-        for card, grade, row in entries:
-            label = pricecharting.GRADE_LABELS[grade]
-            price = prices.get(grade)
-
+        summary = found.get(card_id)
+        for grade, sources in grades:
+            price = graded_sales.priced(summary, grade)
+            if summary is None:
+                record["no_price"] += 1
+                _note(record, card, "No card number to search its sales by.")
+                continue
             if price is None:
                 record["no_price"] += 1
-                _note(record, card, f"PriceCharting has no {label} price.")
+                _note(record, card, graded_sales.describe(summary, grade))
                 continue
 
-            db.insert_price_snapshot(
-                card_id=card["id"],
-                grade=grade,
-                source=row["source"],
-                value=price,
-                source_url=row.get("source_url"),
-                metadata={
-                    "entry_method": "pricecharting",
-                    "provider": "PriceCharting",
-                    "price_label": label,
-                    "page_url": url,
-                },
-            )
+            for source in sources:
+                db.insert_price_snapshot(
+                    card_id=card_id,
+                    grade=grade,
+                    source=source,
+                    value=price["value"],
+                    metadata=_recent_sales_metadata(grade, price, entry_method="recent_sales"),
+                )
             record["updated"] += 1
 
         _progress["done"] = index + 1
+
+
+def _recent_sales_metadata(grade: str, price: dict[str, Any], **extra: Any) -> dict[str, Any]:
+    label = grade.replace("_", " ")
+    used = price["used"]
+    return {
+        **extra,
+        "provider": "The Card API",
+        "price_label": f"the last {used} {label} sale{'s' if used != 1 else ''}",
+        "sale_count": price["sales"],
+        "last_sale": price["last_sale"],
+    }
 
 
 def _scheduled_runs_before_reset() -> int:
@@ -816,7 +830,7 @@ async def _manual_sync() -> None:
 
 
 def start_graded_refresh() -> None:
-    """Re-reads your PSA prices from their PriceCharting pages in the
+    """Updates your graded cards' PSA prices from recent sales in the
     background. Only the Refresh Graded Cards button starts this; no
     scheduled or Refresh Prices sync does. Raises SyncBusy if any sync is
     already running."""
@@ -826,7 +840,7 @@ def start_graded_refresh() -> None:
     # Claimed now, before the task gets to run, so a second click can't slip
     # in between.
     _progress.update(
-        running=True, kind="graded_refresh", phase="pricecharting", done=0, total=0
+        running=True, kind="graded_refresh", phase="graded_sales", done=0, total=0
     )
 
     task = asyncio.create_task(_graded_refresh())
@@ -849,7 +863,7 @@ async def _graded_refresh() -> None:
             _write_state(state)
 
             try:
-                await _pull_pricecharting(record)
+                await _pull_graded_sales(record)
             except Exception as exc:
                 logger.exception("Graded card refresh failed")
                 record["error"] = f"{type(exc).__name__}: {exc}"
@@ -897,9 +911,18 @@ def last_finished_syncs() -> list[dict[str, Any]]:
 
 
 # Source name for Grading Opportunities' PriceCharting prices (Grade 9 /
-# PSA 10 of raw cards you linked to their PriceCharting page).
+# PSA 10 of raw cards you linked to their PriceCharting page), saved until
+# PriceCharting started refusing automated requests.
 PRICE_GUIDE_SOURCE = "PriceCharting price guide"
+# What replaced them: each raw card's recent PSA 9 / PSA 10 sales.
+GRADING_SALES_SOURCE = "Recent PSA sales (The Card API)"
 GRADING_GRADES = ("PSA_9", "PSA_10")
+
+# Each card's PSA population report from PokeTrace, kept in app_state:
+# {card id: {"counts", "total", "gem_rate", "updated_at", "fetched_at"}}.
+POPULATION_KEY = "psa_population"
+# PSA's report changes slowly, and PokeTrace's population requests are few.
+POPULATION_MAX_AGE = timedelta(days=7)
 
 
 def _grading_snapshot_rows(card_id: str, url: str, page: dict[str, Any]) -> list[dict[str, Any]]:
@@ -942,17 +965,35 @@ def _new_grading_record() -> dict[str, Any]:
         "attempted": 0,
         "updated": 0,
         "failed": 0,
-        "no_link": 0,
+        "no_sales": 0,
+        "populations": 0,
+        "population_note": None,
         "stopped_early": None,
         "issues": [],
     }
 
 
+def grading_sales_rows(card_id: str, summary: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """Snapshots of a raw card's PSA 9 / PSA 10 prices from recent sales."""
+    rows = []
+    for grade in GRADING_GRADES:
+        price = graded_sales.priced(summary, grade)
+        if price is not None:
+            rows.append({
+                "card_id": card_id,
+                "grade": grade,
+                "source": GRADING_SALES_SOURCE,
+                "value": price["value"],
+                "metadata": _recent_sales_metadata(grade, price),
+            })
+    return rows
+
+
 async def _pull_grading_data(record: dict[str, Any]) -> None:
-    """Grading Opportunities' prices: re-reads the PriceCharting page linked
-    to each raw card you own (Small Hits left out - grading them doesn't
-    pay), one request per card, and saves its Grade 9 and PSA 10 prices and
-    PSA population."""
+    """Grading Opportunities' prices: each raw card you own (Small Hits left
+    out - grading them doesn't pay) gets its PSA 9 and PSA 10 prices from
+    recent sales, one search per card, then its PSA population report
+    (refresh_populations)."""
     items = [
         item
         for item in db.get_collection_items()
@@ -960,50 +1001,82 @@ async def _pull_grading_data(record: dict[str, Any]) -> None:
     ]
     card_ids = list(dict.fromkeys(item["card_id"] for item in items))
     cards = db.get_cards(card_ids)
+    ordered = [cards[card_id] for card_id in card_ids if card_id in cards]
 
-    targets = []
-    for card_id in card_ids:
-        card = cards.get(card_id)
-        url = pricecharting.page_url(
-            ((card or {}).get("marketplace_urls") or {}).get("pricecharting_url")
-        )
-        if url:
-            targets.append((card, url))
-        else:
-            record["no_link"] += 1
-
-    _progress.update(phase="grading", done=0, total=len(targets))
+    _progress.update(phase="grading", done=0, total=len(ordered))
     rows: list[dict[str, Any]] = []
 
     try:
-        for index, (card, url) in enumerate(targets):
+        for index, card in enumerate(ordered):
             record["attempted"] += 1
-            try:
-                page = await pricecharting.get_grading_page(url)
-            except pricecharting.PriceChartingBlocked as exc:
+            found, stopped = await graded_sales.look_up([card])
+            if stopped:
                 record["failed"] += 1
-                record["stopped_early"] = str(exc)
+                record["stopped_early"] = stopped
                 break
-            except Exception as exc:
-                logger.exception("PriceCharting lookup failed for %s", url)
-                record["failed"] += 1
-                _note(record, card, f"PriceCharting: {exc}")
-            else:
-                found = _grading_snapshot_rows(card["id"], url, page)
-                rows.extend(found)
-                if found:
-                    record["updated"] += 1
-                else:
-                    _note(record, card, "PriceCharting has no Grade 9 or PSA 10 price.")
 
+            card_rows = grading_sales_rows(card["id"], found.get(card["id"]))
+            rows.extend(card_rows)
+            if card_rows:
+                record["updated"] += 1
+            else:
+                record["no_sales"] += 1
             _progress["done"] = index + 1
     finally:
         # Saved together at the end (or wherever it stopped).
         db.insert_price_snapshots(rows)
 
+    await refresh_populations(ordered, record)
+
+
+def populations() -> dict[str, dict[str, Any]]:
+    try:
+        return state_store.get(POPULATION_KEY) or {}
+    except Exception:
+        logger.exception("Reading PSA populations failed")
+        return {}
+
+
+async def refresh_populations(cards: list[dict[str, Any]], record: dict[str, Any]) -> None:
+    """Each card's PSA population report from PokeTrace, oldest first, for
+    those last read over a week ago, while PokeTrace's population requests
+    last (the rest wait for the next run)."""
+    saved = populations()
+    now = _now()
+
+    def fetched(card):
+        at = (saved.get(card["id"]) or {}).get("fetched_at")
+        return datetime.fromisoformat(at) if at else None
+
+    due = [card for card in cards if card.get("poketrace_id") and not (
+        fetched(card) and now - fetched(card) < POPULATION_MAX_AGE
+    )]
+    due.sort(key=lambda card: fetched(card) or datetime.min.replace(tzinfo=now.tzinfo))
+
+    _progress.update(phase="population", done=0, total=len(due))
+    try:
+        for index, card in enumerate(due):
+            try:
+                population = await poketrace.get_population(card["poketrace_id"])
+            except poketrace.PokeTraceRateLimited as exc:
+                record["population_note"] = (
+                    f"{len(due) - index} PSA population reports wait for the next refresh ({exc})"
+                )
+                break
+            except poketrace.PokeTraceError as exc:
+                _note(record, card, f"PokeTrace population: {exc}")
+                continue
+
+            saved[card["id"]] = {**(population or {"counts": None}), "fetched_at": now.isoformat()}
+            if population:
+                record["populations"] += 1
+            _progress["done"] = index + 1
+    finally:
+        state_store.set(POPULATION_KEY, saved)
+
 
 def start_grading_refresh() -> None:
-    """Refreshes Grading Opportunities' PriceCharting prices in the
+    """Refreshes Grading Opportunities' PSA prices and populations in the
     background. Started by the twice-weekly GitHub Action
     (.github/workflows/grading-data.yml). Raises SyncBusy if any sync is
     already running."""

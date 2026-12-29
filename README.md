@@ -313,11 +313,15 @@ https://www.psacard.com/cardfacts
 If you later add a second legitimate source, use a different source name.
 The app will calculate the median of the newest value from each source.
 
-**PriceCharting links can be refreshed.** If the source URL is a
-PriceCharting card page, **Refresh Graded Cards** re-reads that page for the
-grade you own
-(PSA 8 → "Grade 8", PSA 9 → "Grade 9", PSA 10 → "PSA 10") and replaces your
-price with it. The collection then shows **PriceCharting** instead of
+**Fill from recent sales** fills PSA 8, 9 and 10 with the median of the
+card's recent eBay PSA sales (last 30 days, via The Card API) for you to
+check and save. Prices you save are yours and stay as they are.
+
+**Refresh Graded Cards keeps refreshed prices current.** A graded card
+whose price was last set by a refresh (from its PriceCharting page before
+PriceCharting started refusing automated requests in December 2026, or from
+recent sales since) gets the grade you own updated from its recent PSA
+sales. The collection then shows **recent eBay sales** instead of
 **Manual**.
 
 ## Slab photos
@@ -333,8 +337,7 @@ art.
    its `collection_items` row.
 
 Graded cards without a photo show the card art in a drawn slab. Changing a
-card's variant keeps its cert number. PriceCharting's Grade 8 and Grade 9 cover every grading company,
-not only PSA.
+card's variant keeps its cert number.
 
 ---
 
@@ -348,8 +351,9 @@ refreshing the page never calls them; it only reads what's saved in Supabase.
 2. When you press **Refresh Prices** (same endpoint, 15-minute cooldown).
 3. When you add a card or change its variant (one PokeTrace request for that
    card).
-4. When you press **Refresh Graded Cards**, which only re-reads your
-   PriceCharting links (below). Nothing else ever triggers it.
+4. When you press **Refresh Graded Cards**, which only updates your graded
+   cards' PSA prices from recent sales (below). Nothing else ever triggers
+   it.
 5. When you press **SYNC SMALL HITS** in the Small Hits drawer (after
    confirming). It prices only your small hits (cards kept in the drawer,
    e.g. ones worth under $2); nothing else ever prices them. Small hits
@@ -380,11 +384,15 @@ What a sync does:
   the scheduled syncs before the reset. A graded failure never affects raw
   prices that were already saved.
 
-What **Refresh Graded Cards** does: for each card you own graded whose PSA
-price links to a PriceCharting page, that page is read once (3 seconds
-apart) and only the grade you own is updated. Cards without such a link are
-skipped. If PriceCharting refuses a request, the rest are skipped and your
-prices stay as they were.
+What **Refresh Graded Cards** does: each card you own graded is searched on
+The Card API once (`CARDAPI_KEY`, the same key the sports section uses;
+free, 5,000 sale records a day). A sale counts only when its title has the
+card's Pokémon and number (159/156 or #159, never 14/132 for a #132), its
+language and its variant (Reverse Holo, 1st Edition), and it's PSA-graded
+with a confirmed price. The grade you own gets the median of its last 10
+sales from the past 30 days, when there are at least 2; otherwise it keeps
+its price. Prices you typed yourself are never changed. Only the medians
+are kept, never the sales (The Card API's terms).
 
 ---
 
@@ -394,8 +402,8 @@ Only the newest snapshot from each source counts. Then, per grade:
 
 1. **Your manual entry wins.** A PSA value you enter overrides automated data
    for that grade. Several manual entries are blended by median. A value
-   re-read from your PriceCharting link counts as your entry and
-   replaces the one it came from. It's charted as a market move, not a
+   updated by Refresh Graded Cards counts as your entry and replaces the
+   one it came from. It's charted as a market move, not a
    correction.
 2. **Raw cards** use Near Mint prices for the exact variant only:
    - TCGPlayer's Near Mint market price is the primary signal.
@@ -442,11 +450,16 @@ a PSA 9 would be worth over the raw card plus a grading cost ($30 by
 default; set `GRADING_COST` on the backend, or change it on the page). It
 only uses stored prices for the same card and variant, and shows "Graded
 pricing unavailable" otherwise. Its PSA 9 / PSA 10 prices come from each raw
-card's PriceCharting page: add the link with **Add link** under View all
-(saving reads the page once), and the GitHub Action
-`.github/workflows/grading-data.yml` re-reads every linked page on Mondays
-and Thursdays in the background. Small Hits are left out. Cards without a
-link fall back to stored TCGGO prices. The score formula is in
+card's recent PSA sales (The Card API, matched as for Refresh Graded Cards),
+and its gem rate from PSA's population report via PokeTrace (free on every
+plan, one request per card, each card at most once a week). The GitHub
+Action `.github/workflows/grading-data.yml` refreshes both on Mondays and
+Thursdays at 8:37 PM Eastern, just after PokeTrace's daily reset, since its
+population requests share a 100-a-day limit with the price syncs. Small
+Hits are left out. A card with too few recent sales keeps its last price
+(PriceCharting's, from before it started refusing requests), and otherwise
+falls back to stored TCGGO prices. **Check any card** looks up any card the
+same way, from the card search. The score formula is in
 `backend/app/services/grading.py` and explained on the page. Market
 opportunity only; the actual grade depends on the card's condition.
 

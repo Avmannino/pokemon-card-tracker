@@ -18,11 +18,20 @@ from .config import settings
 from .schemas import (
     AddCollectionRequest,
     GradedValuesRequest,
+    GradingCheckRequest,
     PriceChartingLinkRequest,
     QuantityRequest,
     VariantChangeRequest,
 )
-from .services import cardsight, grading, poketrace, price_sync, pricecharting, sports
+from .services import (
+    cardsight,
+    graded_sales,
+    grading,
+    poketrace,
+    price_sync,
+    pricecharting,
+    sports,
+)
 from .services.portfolio import build_dashboard, lot_price, value_changes
 from .services.valuation import (
     build_market_values,
@@ -193,6 +202,7 @@ def _load_collection_data() -> dict[str, Any]:
     """Everything the collection and dashboard are built from, read once
     for both. Reads that don't depend on each other run side by side."""
     sports_totals = db.reads.submit(_load_sports_totals)
+    populations = db.reads.submit(price_sync.populations)
     last_syncs = db.reads.submit(price_sync.last_finished_syncs)
     items = db.get_collection_items()
 
@@ -222,6 +232,7 @@ def _load_collection_data() -> dict[str, Any]:
         "snapshots": db.get_price_snapshots_for_cards(card_ids),
         "cards": cards.result(),
         "last_syncs": last_syncs.result(),
+        "populations": populations.result(),
         **sports_totals.result(),
     }
 
@@ -323,7 +334,9 @@ def _build_responses() -> dict[str, Any]:
     return {
         "collection": _json_bytes(collection),
         "dashboard": _json_bytes(dashboard),
-        "grading_inputs": grading.inputs_from_collection(collection["items"], data["snapshots"]),
+        "grading_inputs": grading.inputs_from_collection(
+            collection["items"], data["snapshots"], data.get("populations")
+        ),
     }
 
 
@@ -786,8 +799,8 @@ async def refresh_now() -> dict[str, bool]:
 
 @app.post("/api/refresh-graded", status_code=202)
 async def refresh_graded() -> dict[str, bool]:
-    """"Refresh Graded Cards": re-reads your PSA prices from their
-    PriceCharting pages in the background. Never runs on a schedule;
+    """"Refresh Graded Cards": updates your PSA prices from recent sales in
+    the background. Never runs on a schedule;
     progress is reported by /api/refresh-status."""
     try:
         price_sync.start_graded_refresh()
@@ -797,34 +810,59 @@ async def refresh_graded() -> dict[str, bool]:
     return {"started": True}
 
 
-@app.get("/api/grading-checker/search")
-async def grading_checker_search(
-    q: str = Query(min_length=2, max_length=100),
-) -> dict[str, Any]:
-    """Grading checker: cards on PriceCharting matching `q` (one PriceCharting
-    request, only when you search)."""
-    try:
-        return {"results": await pricecharting.search(q)}
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"PriceCharting search failed: {exc}") from exc
-
-
-@app.get("/api/grading-checker/card")
+@app.post("/api/grading-checker/card")
 async def grading_checker_card(
-    url: str = Query(min_length=10, max_length=500),
+    request: GradingCheckRequest,
     grading_cost: float | None = Query(default=None, ge=0, le=1000),
 ) -> dict[str, Any]:
-    """Grading checker: any card's grading outlook from its PriceCharting
-    page, without adding it (one PriceCharting request)."""
-    if pricecharting.page_url(url) is None:
-        raise HTTPException(status_code=400, detail="That isn't a PriceCharting card page.")
+    """Grading checker: any card's grading outlook, without adding it - its
+    raw price from the card search, its PSA 9 / PSA 10 prices from recent
+    sales (one or two Card API searches) and its PSA population (one
+    PokeTrace request, skipped when few are left today)."""
+    card = {**request.model_dump(), "id": request.poketrace_id}
+    found, stopped = await graded_sales.look_up([card])
+    if stopped:
+        raise HTTPException(status_code=503, detail=f"Recent sales unavailable: {stopped}")
+
+    population, population_note = None, None
     try:
-        page = await pricecharting.get_card(url)
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Couldn't read the PriceCharting page: {exc}") from exc
+        population = await poketrace.get_population(request.poketrace_id)
+    except poketrace.PokeTraceError as exc:
+        population_note = f"No PSA population report today: {exc}"
 
     cost = settings.grading_cost if grading_cost is None else grading_cost
-    return grading.check_card(page, cost)
+    return {
+        **grading.check_card(card, request.raw_value, found.get(card["id"]), population, cost),
+        "population_note": population_note,
+    }
+
+
+@app.get("/api/cards/{card_id}/recent-graded-prices")
+async def recent_graded_prices(card_id: str) -> dict[str, Any]:
+    """A card's PSA 8 / 9 / 10 prices from its recent sales, to fill in the
+    PSA values form (one or two Card API searches; nothing is saved)."""
+    card = db.get_card(card_id)
+    if not card:
+        raise HTTPException(status_code=404, detail="Card not found.")
+
+    found, stopped = await graded_sales.look_up([card])
+    if stopped:
+        raise HTTPException(status_code=503, detail=f"Recent sales unavailable: {stopped}")
+
+    summary = found.get(card_id)
+    if summary is None:
+        raise HTTPException(status_code=400, detail="This card has no number to search its sales by.")
+
+    grades = ("PSA_8", "PSA_9", "PSA_10")
+    return {
+        "source": price_sync.GRADED_SALES_SOURCE,
+        "prices": {grade: graded_sales.priced(summary, grade) for grade in grades},
+        "notes": {
+            grade: graded_sales.describe(summary, grade)
+            for grade in grades
+            if graded_sales.priced(summary, grade) is None
+        },
+    }
 
 
 @app.put("/api/cards/{card_id}/pricecharting-link")
@@ -866,8 +904,9 @@ async def set_pricecharting_link(
 
 @app.post("/api/refresh-grading-data", status_code=202)
 async def refresh_grading_data() -> dict[str, bool]:
-    """Re-reads the PriceCharting page of every linked raw card (Small Hits
-    left out) for Grading Opportunities, in the background. Run twice a
+    """Refreshes Grading Opportunities' PSA 9 / PSA 10 prices (recent sales)
+    and PSA populations (PokeTrace) for every raw card (Small Hits left
+    out), in the background. Run twice a
     week by .github/workflows/grading-data.yml; progress is reported by
     /api/refresh-status."""
     try:

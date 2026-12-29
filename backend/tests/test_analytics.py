@@ -356,72 +356,81 @@ class PriceChartingGradingPrices(unittest.TestCase):
 
 
 class GradingDataRefresh(unittest.IsolatedAsyncioTestCase):
-    async def test_reads_each_linked_raw_card_once(self):
-        link = "https://www.pricecharting.com/game/pokemon-astral-radiance/hoothoot-tg12"
+    async def test_recent_sales_and_populations_for_each_raw_card(self):
         items = [
-            {"id": "i1", "card_id": "linked", "ownership_grade": "RAW"},
-            {"id": "i2", "card_id": "linked", "ownership_grade": "RAW"},
-            {"id": "i3", "card_id": "unlinked", "ownership_grade": "RAW"},
+            {"id": "i1", "card_id": "a", "ownership_grade": "RAW"},
+            {"id": "i2", "card_id": "a", "ownership_grade": "RAW"},
+            {"id": "i3", "card_id": "b", "ownership_grade": "RAW"},
             {"id": "i4", "card_id": "small", "ownership_grade": "RAW", "small_hit": True},
             {"id": "i5", "card_id": "graded", "ownership_grade": "PSA_10"},
         ]
-        cards = {
-            "linked": {"id": "linked", "marketplace_urls": {"pricecharting_url": link + "?q=x"}},
-            "unlinked": {"id": "unlinked", "marketplace_urls": {}},
-            "small": {"id": "small", "marketplace_urls": {"pricecharting_url": link}},
-            "graded": {"id": "graded", "marketplace_urls": {"pricecharting_url": link}},
-        }
-        fetched, inserted = [], []
-        population = [0, 0, 0, 1, 2, 5, 10, 30, 60, 40]
+        cards = {card_id: {"id": card_id, "poketrace_id": f"pt-{card_id}"} for card_id in ("a", "b")}
+        searched, inserted, saved = [], [], {}
+        stored = {"b": {"counts": [1] * 10, "fetched_at": datetime.now(timezone.utc).isoformat()}}
 
-        async def fake_page(url):
-            fetched.append(url)
-            return {"prices": {"PSA_8": 150.0, "PSA_9": 164.03, "PSA_10": 400.0},
-                    "psa_population": population}
+        async def fake_look_up(batch):
+            searched.extend(card["id"] for card in batch)
+            return {card["id"]: {
+                "PSA_9": {"value": 55.0, "sales": 3, "used": 3, "last_sale": "2026-12-20"},
+                "PSA_10": {"value": 600.0, "sales": 1, "used": 1, "last_sale": "2026-12-20"},
+            } for card in batch}, None
+
+        async def fake_population(poketrace_id):
+            return {"counts": [0, 0, 0, 0, 2, 2, 3, 12, 43, 49], "total": 111, "gem_rate": 0.44}
 
         with mock.patch.object(price_sync.db, "get_collection_items", lambda: items), \
              mock.patch.object(price_sync.db, "get_cards", lambda ids: {i: cards[i] for i in ids}), \
              mock.patch.object(price_sync.db, "insert_price_snapshots", lambda rows: inserted.extend(rows)), \
-             mock.patch.object(pricecharting, "get_grading_page", fake_page):
+             mock.patch.object(price_sync.graded_sales, "look_up", fake_look_up), \
+             mock.patch.object(price_sync.poketrace, "get_population", fake_population), \
+             mock.patch.object(price_sync.state_store, "get", lambda key: dict(stored)), \
+             mock.patch.object(price_sync.state_store, "set", lambda key, value: saved.update(value)):
             record = price_sync._new_grading_record()
             await price_sync._pull_grading_data(record)
 
-        self.assertEqual(fetched, [link])
-        self.assertEqual(sorted(row["grade"] for row in inserted), ["PSA_10", "PSA_9"])
-        self.assertEqual({row["card_id"] for row in inserted}, {"linked"})
-        self.assertEqual((record["updated"], record["no_link"]), (1, 1))
-        self.assertTrue(all(row["metadata"]["psa_population"] == population for row in inserted))
+        self.assertEqual(searched, ["a", "b"])
+        # PSA 10 had one sale: not enough to price.
+        self.assertEqual([(row["card_id"], row["grade"], row["value"]) for row in inserted],
+                         [("a", "PSA_9", 55.0), ("b", "PSA_9", 55.0)])
+        self.assertTrue(all(row["source"] == price_sync.GRADING_SALES_SOURCE for row in inserted))
+        # b's population was read this week, so only a's is looked up.
+        self.assertEqual(saved["a"]["counts"][-1], 49)
+        self.assertEqual(saved["b"], stored["b"])
+        self.assertEqual((record["updated"], record["populations"]), (2, 1))
 
+        values = build_market_values([{**inserted[0], "observed_at": at(0).isoformat()}])
+        self.assertEqual((values["PSA_9"]["estimate"], values["PSA_9"]["method"]), (55.0, "recent_sales"))
+
+    async def test_populations_wait_when_poketrace_runs_low(self):
+        async def limited(poketrace_id):
+            raise price_sync.poketrace.PokeTraceRateLimited("2 left")
+
+        record = price_sync._new_grading_record()
+        with mock.patch.object(price_sync.poketrace, "get_population", limited), \
+             mock.patch.object(price_sync.state_store, "get", lambda key: {}), \
+             mock.patch.object(price_sync.state_store, "set", lambda key, value: None):
+            await price_sync.refresh_populations([{"id": "a", "poketrace_id": "x"}], record)
+        self.assertIn("1 PSA population reports wait", record["population_note"])
 
 
 class GradingChecker(unittest.TestCase):
-    CARD_PAGE = """
-    <h1 id="product_name" class="chart_title"> Hoothoot #TG12
-      <a href="/console/pokemon-astral-radiance"> Pokemon Astral Radiance </a></h1>
-    <img src="https://storage.googleapis.com/images.pricecharting.com/abc123/240.jpg">
-    <div id="full-prices"><table>
-      <tr><td>Ungraded</td><td class="price js-price">$7.99</td></tr>
-      <tr><td>Grade 9</td><td class="price js-price">$55.00</td></tr>
-      <tr><td>PSA 10</td><td class="price js-price">$599.50</td></tr>
-    </table></div>
-    <script>
-    VGPC.pop_data = {"cgc":[0,0,0,0,0,4,4,48,55,92],"psa":[0,0,0,0,2,2,3,12,43,49]};
-    </script>
-    """
+    def test_any_card_is_checked_like_your_own_cards(self):
+        card = {"id": "pt-1", "name": "Hoothoot", "card_number": "TG12/TG30", "set_name": "Astral Radiance"}
+        sales = {"PSA_9": {"value": 55.0, "sales": 4, "used": 4, "last_sale": "2026-12-20"},
+                 "PSA_10": {"value": 599.5, "sales": 6, "used": 6, "last_sale": "2026-12-21"}}
+        population = {"counts": [0, 0, 0, 0, 2, 2, 3, 12, 43, 49], "total": 111}
 
-    def test_card_page_is_checked_like_your_own_cards(self):
-        page = pricecharting.parse_card_page(
-            self.CARD_PAGE, "https://www.pricecharting.com/game/pokemon-astral-radiance/hoothoot-tg12"
-        )
-        self.assertEqual((page["name"], page["set_name"]), ("Hoothoot #TG12", "Pokemon Astral Radiance"))
-        self.assertEqual(page["prices"], {"RAW": 7.99, "PSA_9": 55.0, "PSA_10": 599.5})
-        self.assertEqual(page["psa_population"], [0, 0, 0, 0, 2, 2, 3, 12, 43, 49])
-
-        result = grading.check_card(page, grading_cost=30)
+        result = grading.check_card(card, 7.99, sales, population, grading_cost=30)
         self.assertEqual(result["psa10_net"], 561.51)
         self.assertEqual(result["psa9_net"], 17.01)
         self.assertEqual((result["gem_rate"], result["psa_graded"]), (44.1, 111))
         self.assertEqual(result["label"], "Excellent Opportunity")
+
+    def test_populations_from_poketrace_come_first(self):
+        items = [{"id": "a", "card": {"id": "c1", "name": "c1"}, "ownership_grade": "RAW",
+                  "quantity": 1, "market_values": {}}]
+        inputs = grading.inputs_from_collection(items, {}, {"c1": {"counts": [1] * 10}})
+        self.assertEqual(inputs[0]["psa_population"], [1] * 10)
 
     def test_a_page_without_a_population_report(self):
         self.assertIsNone(pricecharting.parse_population("<div id='full-prices'></div>"))

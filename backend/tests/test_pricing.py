@@ -685,53 +685,66 @@ class PriceChartingPages(unittest.TestCase):
         self.assertIsNone(pricecharting.page_url("https://www.psacard.com/cardfacts/x"))
 
 
-class PriceChartingRefresh(unittest.IsolatedAsyncioTestCase):
-    async def test_only_the_owned_grade_is_updated_and_replaces_the_manual_price(self):
-        url = "https://www.pricecharting.com/game/pokemon-vivid-voltage/lugia-132?q=lugia"
-        manual = {
-            **snap(17.0, "manual", hours=-48, grade="PSA_9"),
-            "card_id": "c1", "source_url": url,
-        }
-        other_grade = {
-            **snap(150.0, "manual", hours=-48, grade="PSA_10"),
-            "card_id": "c1", "source_url": url,
-        }
+class GradedSalesRefresh(unittest.IsolatedAsyncioTestCase):
+    async def run_refresh(self, history, found):
         items = [
             {"id": "i1", "card_id": "c1", "ownership_grade": "PSA_9", "quantity": 1},
             {"id": "i2", "card_id": "c1", "ownership_grade": "PSA_9", "quantity": 1},
         ]
-        inserted, fetched = [], []
+        inserted, searched = [], []
 
-        async def fake_prices(page):
-            fetched.append(page)
-            return {"PSA_8": 14.0, "PSA_9": 19.5, "PSA_10": 189.63}
+        async def fake_look_up(cards):
+            searched.extend(card["id"] for card in cards)
+            return {"c1": found}, None
 
         patches = [
             mock.patch.object(price_sync.db, "get_collection_items", lambda: items),
             mock.patch.object(price_sync.db, "get_cards", lambda ids: {"c1": {"id": "c1"}}),
-            mock.patch.object(
-                price_sync.db, "get_price_snapshots_for_cards",
-                lambda ids: {"c1": [manual, other_grade]},
-            ),
+            mock.patch.object(price_sync.db, "get_price_snapshots_for_cards", lambda ids: {"c1": history}),
             mock.patch.object(price_sync.db, "insert_price_snapshot", lambda **kw: inserted.append(kw)),
-            mock.patch.object(pricecharting, "get_prices", fake_prices),
+            mock.patch.object(price_sync.graded_sales, "look_up", fake_look_up),
         ]
         for patcher in patches:
             patcher.start()
             self.addCleanup(patcher.stop)
 
         record = price_sync._new_pricecharting_record()
-        await price_sync._pull_pricecharting(record)
+        await price_sync._pull_graded_sales(record)
+        return record, inserted, searched
 
-        self.assertEqual(fetched, ["https://www.pricecharting.com/game/pokemon-vivid-voltage/lugia-132"])
-        self.assertEqual([row["grade"] for row in inserted], ["PSA_9"])
-        self.assertEqual(inserted[0]["value"], 19.5)
-        self.assertEqual(inserted[0]["source"], manual["source"])
+    async def test_a_kept_up_to_date_price_is_replaced_from_recent_sales(self):
+        url = "https://www.pricecharting.com/game/pokemon-vivid-voltage/lugia-132"
+        refreshed = {**snap(17.0, "manual", hours=-48, grade="PSA_9", entry_method="pricecharting"),
+                     "card_id": "c1", "source_url": url}
+        other_grade = {**snap(150.0, "manual", hours=-48, grade="PSA_10"), "card_id": "c1"}
+        found = {"PSA_9": {"value": 21.5, "sales": 4, "used": 4, "last_sale": "2026-12-20"},
+                 "PSA_10": {"value": 99.0, "sales": 5, "used": 5, "last_sale": "2026-12-21"}}
 
-        refreshed = {**snap(19.5, "manual", grade="PSA_9"), **inserted[0]}
-        values = build_market_values([refreshed, manual])
-        self.assertEqual(values["PSA_9"]["estimate"], 19.5)
-        self.assertEqual(values["PSA_9"]["auto_source"], "PriceCharting")
+        record, inserted, searched = await self.run_refresh([refreshed, other_grade], found)
+
+        self.assertEqual(searched, ["c1"])
+        self.assertEqual([(row["grade"], row["value"]) for row in inserted], [("PSA_9", 21.5)])
+        self.assertEqual(inserted[0]["source"], refreshed["source"])
+        self.assertEqual(inserted[0]["metadata"]["entry_method"], "recent_sales")
+        self.assertEqual((record["attempted"], record["updated"]), (1, 1))
+
+        new = {**snap(21.5, "manual", grade="PSA_9"), **inserted[0]}
+        values = build_market_values([new, refreshed])
+        self.assertEqual(values["PSA_9"]["estimate"], 21.5)
+        self.assertEqual(values["PSA_9"]["auto_source"], "recent eBay sales")
+
+    async def test_a_price_you_typed_is_left_alone(self):
+        typed = {**snap(17.0, "manual", grade="PSA_9"), "card_id": "c1"}
+        found = {"PSA_9": {"value": 21.5, "sales": 4, "used": 4, "last_sale": "2026-12-20"}}
+        record, inserted, searched = await self.run_refresh([typed], found)
+        self.assertEqual((inserted, searched, record["skipped"]), ([], [], 1))
+
+    async def test_too_few_sales_keeps_the_old_price(self):
+        found = {"PSA_9": {"value": 400.0, "sales": 1, "used": 1, "last_sale": "2026-12-20"}}
+        record, inserted, _ = await self.run_refresh([], found)
+        self.assertEqual(inserted, [])
+        self.assertEqual(record["no_price"], 1)
+        self.assertIn("Only 1 PSA 9 sale", record["issues"][0]["problem"])
 
 
 if __name__ == "__main__":

@@ -121,27 +121,31 @@ function gradingOpportunitiesPath(gradingCost) {
 }
 
 // Grading checker: cards on PriceCharting matching `query`.
-export function searchGradingChecker(query) {
-  return request(`/api/grading-checker/search?q=${encodeURIComponent(query)}`);
-}
-
-// Grading checker: any card's grading outlook from its PriceCharting page,
-// without adding it.
-export function checkGradingCard(url, gradingCost = null) {
-  const params = new URLSearchParams({ url });
-  if (gradingCost !== null && gradingCost !== undefined) {
-    params.set("grading_cost", String(gradingCost));
-  }
-  return request(`/api/grading-checker/card?${params.toString()}`);
-}
-
-// Links a raw card to its PriceCharting page for Grading Opportunities
-// (empty removes it); saving reads that page once.
-export function setPriceChartingLink(cardId, url) {
-  return request(`/api/cards/${cardId}/pricecharting-link`, {
-    method: "PUT",
-    body: JSON.stringify({ url: url || null }),
+// Grading checker: any card from the card search - owned or not - and its
+// grading outlook from recent PSA sales, without adding it.
+export function checkGradingCard(card, gradingCost = null) {
+  const params =
+    gradingCost === null || gradingCost === undefined
+      ? ""
+      : `?grading_cost=${encodeURIComponent(gradingCost)}`;
+  return request(`/api/grading-checker/card${params}`, {
+    method: "POST",
+    body: JSON.stringify({
+      poketrace_id: card.poketrace_id,
+      name: card.name,
+      card_number: card.card_number,
+      set_name: card.set_name,
+      variant: card.variant,
+      rarity: card.rarity,
+      image_url: card.image_url,
+      raw_value: card.raw_market_estimate ?? null,
+    }),
   });
+}
+
+// A card's PSA 8 / 9 / 10 prices from its recent sales (nothing is saved).
+export function getRecentGradedPrices(cardId) {
+  return request(`/api/cards/${cardId}/recent-graded-prices`);
 }
 
 export function addCollectionItem(payload) {

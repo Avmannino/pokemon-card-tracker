@@ -64,15 +64,28 @@ def _meta(row: dict[str, Any]) -> dict[str, Any]:
     return row.get("metadata") or {}
 
 
+# How a graded card's price is kept up to date after you first set it: from
+# its PriceCharting page (until PriceCharting started refusing automated
+# requests), then from its recent PSA sales (graded_sales).
+AUTO_UPDATES = {"pricecharting": "PriceCharting", "recent_sales": "recent eBay sales"}
+
+
 def is_manual_entry(row: dict[str, Any]) -> bool:
-    """Your own price for a grade: typed in, or re-read by a sync from the
-    PriceCharting page you linked it to."""
-    return _meta(row).get("entry_method") in ("manual", "pricecharting")
+    """Your own price for a grade: typed in, or kept up to date by Refresh
+    Graded Cards (AUTO_UPDATES)."""
+    return _meta(row).get("entry_method") in ("manual", *AUTO_UPDATES)
 
 
 def is_auto_refreshed(row: dict[str, Any]) -> bool:
-    """A manual price that a sync re-read from its PriceCharting page."""
-    return _meta(row).get("entry_method") == "pricecharting"
+    """A manual price that Refresh Graded Cards updated."""
+    return _meta(row).get("entry_method") in AUTO_UPDATES
+
+
+def _auto_label(row: dict[str, Any]) -> str:
+    meta = _meta(row)
+    if meta.get("entry_method") == "recent_sales":
+        return f"Recent eBay sales: {meta.get('price_label')} (auto-updated)"
+    return f"PriceCharting {meta.get('price_label')} (auto-updated)"
 
 
 def grade_label(grade: str) -> str:
@@ -108,7 +121,7 @@ def is_variant_ambiguous(card: dict[str, Any] | None) -> bool:
 
 def source_kind(row: dict[str, Any]) -> str:
     if is_auto_refreshed(row):
-        return "pricecharting"
+        return _meta(row)["entry_method"]
     if is_manual_entry(row):
         return "manual"
 
@@ -121,6 +134,8 @@ def source_kind(row: dict[str, Any]) -> str:
         return "tcggo"
     if provider == "PriceCharting":
         return "pricecharting_guide"
+    if provider == "The Card API":
+        return "recent_sales_guide"
     return "other"
 
 
@@ -321,23 +336,36 @@ def _evaluate_graded(rows, grade, variant_ambiguous) -> dict[str, Any]:
     # Opportunities): that page's price for the grade is used, as for your
     # graded cards. It's your page for this exact card, unlike TCGGO's
     # product-wide sales.
-    guide_rows = [row for row in rows if source_kind(row) == "pricecharting_guide"]
+    #
+    # Or, newer, the card's recent PSA sales (graded_sales, for Grading
+    # Opportunities): the newest of the two is used.
+    guide_rows = [
+        row for row in rows if source_kind(row) in ("pricecharting_guide", "recent_sales_guide")
+    ]
     if guide_rows:
         row = max(guide_rows, key=lambda r: r.get("observed_at") or "")
+        kind = source_kind(row)
         value = _as_float(row.get("value"))
-        label = f"PriceCharting {_meta(row).get('price_label') or grade_label(grade)}"
+        if kind == "recent_sales_guide":
+            label = f"Recent eBay {grade_label(grade)} sales"
+            summary = f"Median of {_meta(row).get('price_label') or 'recent sales'} (The Card API)."
+            method = "recent_sales"
+        else:
+            label = f"PriceCharting {_meta(row).get('price_label') or grade_label(grade)}"
+            summary = f"{label} price from the page you linked."
+            method = "pricecharting_guide"
         return {
             "estimate": round(value, 2) if value is not None else None,
-            "method": "pricecharting_guide",
-            "summary": f"{label} price from the page you linked.",
+            "method": method,
+            "summary": summary,
             "confidence": "MEDIUM",
             "divergence": None,
             "divergent": False,
-            "components": [_component(row, "pricecharting_guide", value, "primary", label=label)]
+            "components": [_component(row, kind, value, "primary", label=label)]
             + [
                 _component(
                     other, source_kind(other), _as_float(other.get("value")), "excluded",
-                    "PriceCharting's price is used instead.",
+                    f"{label} is used instead.",
                 )
                 for other in rows
                 if other is not row
@@ -422,8 +450,10 @@ def _evaluate_graded(rows, grade, variant_ambiguous) -> dict[str, Any]:
 
 
 def _auto_note(manual_rows: list[dict[str, Any]]) -> str:
-    if any(is_auto_refreshed(row) for row in manual_rows):
-        return ", kept up to date from PriceCharting"
+    auto = [row for row in manual_rows if is_auto_refreshed(row)]
+    if auto:
+        newest = max(auto, key=lambda row: row.get("observed_at") or "")
+        return f", kept up to date from {AUTO_UPDATES[_meta(newest)['entry_method']]}"
     return ""
 
 
@@ -443,11 +473,7 @@ def evaluate(
         components = [
             _component(
                 row, source_kind(row), _as_float(row.get("value")), "primary",
-                label=(
-                    f"PriceCharting {_meta(row).get('price_label')} (auto-updated)"
-                    if is_auto_refreshed(row)
-                    else None
-                ),
+                label=_auto_label(row) if is_auto_refreshed(row) else None,
             )
             for row in manual_rows
         ] + [
@@ -558,7 +584,7 @@ def build_market_values(
             "source_url": manual_url,
             # Set when a sync last updated your price from its page.
             "auto_source": (
-                "PriceCharting"
+                AUTO_UPDATES[_meta(newest_manual)["entry_method"]]
                 if newest_manual and is_auto_refreshed(newest_manual)
                 else None
             ),

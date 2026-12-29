@@ -215,17 +215,28 @@ def summarize(records: list[dict[str, Any]], card: dict[str, Any], now: datetime
 _remaining: int | None = None
 
 
-async def search_sales(client: httpx.AsyncClient, query: str) -> list[dict[str, Any]]:
-    """Recent sales whose titles match `query`, newest first."""
+async def search_sales(
+    client: httpx.AsyncClient,
+    query: str,
+    category: str | None = "sports",
+    limit: int = SALES_PER_CARD,
+) -> list[dict[str, Any]]:
+    """Recent sales whose titles match `query`, newest first. `category`
+    None searches every category (Pokémon sales aren't all tagged)."""
     global _remaining
-    if _remaining is not None and _remaining < SALES_PER_CARD + DAILY_RESERVE:
+    if _remaining is not None and _remaining < limit + DAILY_RESERVE:
         raise DailyLimitReached("Today's Card API records are used up; values update tomorrow.")
 
     for attempt in range(2):
         try:
             response = await client.get(
                 "/sales",
-                params={"q": query, "category": "sports", "sort": "date_desc", "limit": SALES_PER_CARD},
+                params={
+                    "q": query,
+                    "sort": "date_desc",
+                    "limit": limit,
+                    **({"category": category} if category else {}),
+                },
             )
         except httpx.HTTPError as exc:
             raise CardApiError(f"Couldn't reach The Card API: {exc}") from exc
