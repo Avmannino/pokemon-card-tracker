@@ -1,56 +1,42 @@
 import asyncio
-import json
 import logging
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
-from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
 from .. import cache, db
 from ..config import settings
-from . import graded_sales, pokemonpricetracker, poketrace, pricecharting, state_store, tcggo
+from . import graded_sales, pokemonpricetracker, poketrace, state_store
 from .valuation import (
     build_market_values,
     is_auto_refreshed,
     is_manual_entry,
-    is_variant_ambiguous,
     latest_by_source,
 )
 
 
 logger = logging.getLogger("price_sync")
 
-# Which pull slot last ran, so restarts (including uvicorn --reload) can
-# never trigger a second pull for a slot that already happened.
-STATE_PATH = Path(__file__).resolve().parents[2] / ".price_sync_state.json"
-
 # Cards are looked up 20 per PokeTrace request, so 300 cards is about 15
 # requests a sync - two syncs a day stay far under PokeTrace Free's 250.
 MAX_CARDS_PER_PULL = 300
 
-# PokeTrace Free burst limit is 1 request / 2 seconds (poketrace.py spaces
-# its own requests).
-REQUEST_SPACING_SECONDS = 2.1
-
 # A sync stops once PokeTrace's remaining daily requests reach this, leaving
 # the rest for searches and adding cards.
 RAW_SYNC_RESERVE = 20
-
-# TCGGO's free plan is a hard 100 requests/day, and a card can cost two
-# requests (id lookup + prices) the first time it is seen.
-MAX_GRADED_CARDS_PER_PULL = 40
 
 # Cards worth less than this each, in the grade you own, belong in Small
 # Hits; at or above it, in the main collection. Every sync re-sorts them.
 SMALL_HIT_LIMIT = 2.0
 
 # Refresh Prices runs a real sync, so repeated clicks are spaced out to keep
-# PokeTrace's 250/day and TCGGO's 100/day for the scheduled pulls.
+# PokeTrace's 250 a day for the scheduled syncs (the GitHub Action runs the
+# same sync).
 MANUAL_SYNC_COOLDOWN = timedelta(minutes=15)
 
-# One sync at a time, scheduled or manual; `_progress` is what the status
-# endpoint reports while it runs.
+# One sync at a time; `_progress` is what the status endpoint reports while
+# it runs.
 _sync_lock = asyncio.Lock()
 _progress: dict[str, Any] = {
     "running": False,
@@ -91,25 +77,13 @@ def _slots_around(now: datetime) -> list[datetime]:
     return sorted(slots)
 
 
-def current_slot(now: datetime) -> datetime:
-    """The most recent scheduled pull time at or before `now`."""
-    return max(slot for slot in _slots_around(now) if slot <= now)
-
-
 def next_slot(now: datetime) -> datetime:
+    """The next scheduled sync (the GitHub Action's AM and PM times)."""
     return min(slot for slot in _slots_around(now) if slot > now)
 
 
 def _read_state() -> dict[str, Any] | None:
-    state = state_store.get("price_sync")
-    if state is not None:
-        return state
-
-    # Older installs kept this in a local file.
-    try:
-        return json.loads(STATE_PATH.read_text())
-    except (FileNotFoundError, json.JSONDecodeError):
-        return None
+    return state_store.get("price_sync")
 
 
 def _write_state(state: dict[str, Any]) -> None:
@@ -176,18 +150,6 @@ def _new_raw_record() -> dict[str, Any]:
     }
 
 
-def _new_graded_record() -> dict[str, Any]:
-    return {
-        "attempted": 0,
-        "with_data": 0,
-        "failed": 0,
-        "skipped": 0,
-        "skipped_variant_ambiguous": 0,
-        "skipped_manual_price": 0,
-        "stopped_early": None,
-    }
-
-
 def _new_pricecharting_record() -> dict[str, Any]:
     # Refresh Graded Cards' results (state "pricecharting", named for where
     # its prices first came from).
@@ -235,35 +197,6 @@ def _card_ids_for_pull(limit: int, small_hits: bool = False) -> tuple[list[str],
     return unique_card_ids[:limit], max(0, len(unique_card_ids) - limit)
 
 
-def _graded_card_ids_for_pull(limit: int) -> tuple[list[str], int, int]:
-    """(card ids that need TCGGO's graded prices, how many were left out by
-    `limit`, how many cards were skipped because you priced them yourself).
-
-    Only cards you own graded: the collection shows only the grade you own,
-    so PSA prices for raw cards would go unused. And a grade you priced
-    yourself (typed in or from PriceCharting) always overrides TCGGO."""
-    graded = [
-        item
-        for item in db.get_collection_items()
-        if item["ownership_grade"] != "RAW" and not item.get("small_hit")
-    ]
-    card_ids = list(dict.fromkeys(item["card_id"] for item in graded))
-
-    priced = {
-        (card_id, row["grade"])
-        for card_id, rows in db.get_price_snapshots_for_cards(card_ids).items()
-        for row in rows
-        if is_manual_entry(row)
-    }
-    needed = list(dict.fromkeys(
-        item["card_id"]
-        for item in graded
-        if (item["card_id"], item["ownership_grade"]) not in priced
-    ))
-
-    return needed[:limit], max(0, len(needed) - limit), len(card_ids) - len(needed)
-
-
 @asynccontextmanager
 async def _syncing(kind: str):
     async with _sync_lock:
@@ -284,9 +217,9 @@ def _note(record: dict[str, Any], card: dict[str, Any], problem: str) -> None:
 async def _pull_raw(
     record: dict[str, Any],
     small_hits: bool = False,
-) -> dict[str, dict[str, Any]]:
+) -> None:
     """Pulls raw prices for every card in the collection, counting results
-    into `record`. Returns each card's variant siblings (for the graded pull).
+    into `record`.
 
     Cards are looked up 20 TCGPlayer products per request, which returns
     every variant of those printings; each card is then matched to its exact
@@ -303,7 +236,6 @@ async def _pull_raw(
 
     batched = [key for key in by_printing if key is not None]
     singles = by_printing.get(None, [])
-    siblings_by_card: dict[str, dict[str, Any]] = {}
     done = 0
 
     # Matched cards wait here and are saved a batch at a time (one request
@@ -357,9 +289,6 @@ async def _pull_raw(
                 siblings = poketrace.variant_siblings(
                     poketrace.saved_printing_key(card), remote_cards or [remote]
                 )
-                if siblings is not None:
-                    siblings_by_card[card["id"]] = siblings
-
                 pending_rows.extend(_raw_snapshot_rows(card, remote))
                 pending_cards.append((card, poketrace.normalize_card(remote), siblings))
         except poketrace.PokeTraceRateLimited:
@@ -406,8 +335,6 @@ async def _pull_raw(
         record["stopped_early"] = str(exc)
     finally:
         flush()
-
-    return siblings_by_card
 
 
 # Where Refresh Graded Cards saves a price for a grade that hasn't had one
@@ -582,200 +509,6 @@ def _tracker_price_metadata(grade: str, price: dict[str, Any]) -> dict[str, Any]
     }
 
 
-def _scheduled_runs_before_reset() -> int:
-    """Scheduled syncs still to come before TCGGO's daily quota resets."""
-    seconds = tcggo.seconds_until_reset()
-    if seconds is None:
-        return 0
-
-    now = _now()
-    end = now + timedelta(seconds=seconds)
-
-    return sum(1 for slot in _slots_around(now) if now < slot <= end)
-
-
-async def _pull_graded(
-    record: dict[str, Any],
-    siblings_by_card: dict[str, dict[str, Any]] | None = None,
-) -> None:
-    """Pulls graded prices for the cards you own graded and haven't priced
-    yourself (see _graded_card_ids_for_pull), counting results into
-    `record`. Stops once TCGGO's remaining daily requests would no longer
-    cover the scheduled syncs still to come before the quota resets, so no
-    sync (manual or scheduled) can push the day into paid overage.
-
-    A card whose TCGPlayer product covers several variants is skipped
-    without a request: TCGGO only knows the product, so its graded sales
-    couldn't be tied to your variant."""
-    card_ids, record["skipped"], record["skipped_manual_price"] = (
-        _graded_card_ids_for_pull(MAX_GRADED_CARDS_PER_PULL)
-    )
-    siblings_by_card = siblings_by_card or {}
-    _progress.update(phase="graded", done=0, total=len(card_ids))
-
-    upcoming = _scheduled_runs_before_reset()
-    reserve = upcoming * len(card_ids) + (5 if upcoming else 0)
-
-    for index, card_id in enumerate(card_ids):
-        remaining = tcggo.requests_remaining()
-        if remaining is not None and remaining <= reserve:
-            hours = (tcggo.seconds_until_reset() or 0) / 3600
-            record["stopped_early"] = (
-                f"Graded sync paused: {remaining} TCGGO requests left today, "
-                f"kept for the {upcoming} scheduled sync(s) before the quota "
-                f"resets in {hours:.1f}h."
-            )
-            break
-
-        card = db.get_card(card_id)
-        if card and card_id in siblings_by_card:
-            card = {**card, "variant_siblings": siblings_by_card[card_id]}
-
-        if card and is_variant_ambiguous(card):
-            record["skipped_variant_ambiguous"] += 1
-            _progress["done"] = index + 1
-            continue
-
-        record["attempted"] += 1
-
-        try:
-            if card and await pull_card_graded_prices(card):
-                record["with_data"] += 1
-        except tcggo.TcggoRateLimited as exc:
-            record["failed"] += 1
-            record["stopped_early"] = str(exc)
-            break
-        except Exception:
-            record["failed"] += 1
-            logger.exception("Graded price pull failed for card %s", card_id)
-
-        _progress["done"] = index + 1
-
-
-async def sync_all_cards(slot: datetime) -> None:
-    # Keep the other records ("graded", "manual") when rewriting this one.
-    state = _read_state() or {}
-    state.update(
-        {
-            "slot": slot.isoformat(),
-            "started_at": _now().isoformat(),
-            "finished_at": None,
-            **_new_raw_record(),
-        }
-    )
-
-    # Recorded up front: a crash or restart mid-pull must not cause a second
-    # pull for the same slot.
-    _write_state(state)
-
-    await _pull_raw(state)
-
-    state["finished_at"] = _now().isoformat()
-    _write_state(state)
-
-    logger.info(
-        "Price pull finished: %s succeeded, %s failed, %s skipped",
-        state["succeeded"],
-        state["failed"],
-        state["skipped"],
-    )
-
-
-async def pull_card_graded_prices(card: dict[str, Any]) -> int:
-    """Saves PSA 7-10 eBay sold medians for one card. Returns how many grades
-    had data (0 when TCGGO has no graded sales for the card)."""
-    api_id = await tcggo.resolve_card_id(card)
-    if api_id is None:
-        return 0
-
-    medians = await tcggo.get_psa_medians(api_id)
-
-    for grade, (median, sample_size) in medians.items():
-        db.insert_price_snapshot(
-            card_id=card["id"],
-            grade=f"PSA_{grade}",
-            source=tcggo.SOURCE_LABEL,
-            value=median,
-            metadata={
-                "provider": "TCGGO",
-                "underlying_source": "ebay",
-                "grader": "PSA",
-                "currency": "USD",
-                "sample_size": sample_size,
-                # TCGGO matches on the TCGPlayer product, which is only one
-                # variant when the product has one (checked before pulling).
-                "variant": card.get("variant"),
-                "tcggo_id": api_id,
-            },
-        )
-
-    return len(medians)
-
-
-async def sync_graded_prices(slot: datetime) -> None:
-    graded = {
-        "slot": slot.isoformat(),
-        "started_at": _now().isoformat(),
-        "finished_at": None,
-        **_new_graded_record(),
-    }
-
-    # Recorded up front, like the raw pull, so it can run at most once per
-    # slot no matter how often the backend restarts.
-    state = _read_state() or {}
-    state["graded"] = graded
-    _write_state(state)
-
-    await _pull_graded(graded)
-
-    graded["finished_at"] = _now().isoformat()
-    state = _read_state() or {}
-    state["graded"] = graded
-    _write_state(state)
-
-    logger.info(
-        "Graded price pull finished: %s with data, %s failed, %s attempted",
-        graded["with_data"],
-        graded["failed"],
-        graded["attempted"],
-    )
-
-
-async def run_scheduler() -> None:
-    """Pulls prices once per slot (AM and PM). Also catches up on startup if
-    the current slot's pull never happened, e.g. the backend was off.
-
-    Raw prices (PokeTrace) and graded prices (TCGGO) are tracked separately,
-    each at most once per slot. Manual syncs never touch these slot records,
-    so they neither use up nor replace a scheduled pull."""
-    while True:
-        slot = current_slot(_now())
-        state = _read_state() or {}
-
-        needs_raw = state.get("slot") != slot.isoformat()
-        needs_graded = (
-            tcggo.is_configured()
-            and (state.get("graded") or {}).get("slot") != slot.isoformat()
-        )
-
-        if needs_raw or needs_graded:
-            async with _syncing("scheduled"):
-                if needs_raw:
-                    try:
-                        await sync_all_cards(slot)
-                    except Exception:
-                        logger.exception("Scheduled price pull failed")
-
-                if needs_graded:
-                    try:
-                        await sync_graded_prices(slot)
-                    except Exception:
-                        logger.exception("Scheduled graded price pull failed")
-
-        wait = (next_slot(_now()) - _now()).total_seconds()
-        await asyncio.sleep(max(wait, 0) + 1)
-
-
 def small_hit_moves(items, value_each) -> tuple[list[str], list[str]]:
     """(item ids to move into Small Hits, item ids to move back to the
     collection), by each item's current value per card (`value_each`).
@@ -880,27 +613,16 @@ async def _manual_sync() -> None:
                 "finished_at": None,
                 "error": None,
                 "raw": _new_raw_record(),
-                "graded": _new_graded_record(),
             }
 
             state = _read_state() or {}
             state["manual"] = record
             _write_state(state)
 
-            # Raw and graded are independent: a graded failure or quota stop
-            # never undoes or blocks the raw prices already saved.
-            siblings_by_card: dict[str, dict[str, Any]] = {}
             try:
-                siblings_by_card = await _pull_raw(record["raw"])
+                await _pull_raw(record["raw"])
             except Exception as exc:
                 logger.exception("Manual raw price sync failed")
-                record["error"] = f"{type(exc).__name__}: {exc}"
-
-            try:
-                if tcggo.is_configured():
-                    await _pull_graded(record["graded"], siblings_by_card)
-            except Exception as exc:
-                logger.exception("Manual price sync failed")
                 record["error"] = f"{type(exc).__name__}: {exc}"
 
             await _reclassify(record)
@@ -913,10 +635,9 @@ async def _manual_sync() -> None:
             await _rebuild_cache()
 
             logger.info(
-                "Manual sync finished: raw %s/%s, graded %s with data",
+                "Manual sync finished: raw %s/%s",
                 record["raw"]["succeeded"],
                 record["raw"]["attempted"],
-                record["graded"]["with_data"],
             )
     finally:
         _progress.update(running=False, phase=None)
@@ -1024,11 +745,9 @@ def last_finished_syncs() -> list[dict[str, Any]]:
     return sorted(finished, key=lambda sync: datetime.fromisoformat(sync["started_at"]))
 
 
-# Source name for Grading Opportunities' PriceCharting prices (Grade 9 /
-# PSA 10 of raw cards you linked to their PriceCharting page), saved until
-# PriceCharting started refusing automated requests.
-PRICE_GUIDE_SOURCE = "PriceCharting price guide"
-# What replaced them: each raw card's recent PSA 9 / PSA 10 sales.
+# Grading Opportunities' prices from each raw card's recent PSA 9 / PSA 10
+# sales on The Card API. (Older rows from PriceCharting, before it started
+# refusing automated requests, are "PriceCharting price guide".)
 GRADING_SALES_SOURCE = "Recent PSA sales (The Card API)"
 GRADING_GRADES = ("PSA_9", "PSA_10")
 
@@ -1051,41 +770,6 @@ TRACKER_FRESH = timedelta(days=7)
 POPULATION_KEY = "psa_population"
 # PSA's report changes slowly, and PokeTrace's population requests are few.
 POPULATION_MAX_AGE = timedelta(days=7)
-
-
-def _grading_snapshot_rows(card_id: str, url: str, page: dict[str, Any]) -> list[dict[str, Any]]:
-    """Snapshots for a pricecharting.get_grading_page result. The page's PSA
-    population rides along in their metadata (Grading Opportunities' gem
-    rate), so it needs no table of its own."""
-    prices = page["prices"]
-    population = page.get("psa_population")
-
-    return [
-        {
-            "card_id": card_id,
-            "grade": grade,
-            "source": PRICE_GUIDE_SOURCE,
-            "value": prices[grade],
-            "source_url": url,
-            "metadata": {
-                "provider": "PriceCharting",
-                "price_label": pricecharting.GRADE_LABELS[grade],
-                "page_url": url,
-                **({"psa_population": population} if population else {}),
-            },
-        }
-        for grade in GRADING_GRADES
-        if prices.get(grade) is not None
-    ]
-
-
-async def pull_card_grading_prices(card_id: str, url: str) -> int:
-    """One raw card's Grade 9 / PSA 10 prices (and PSA population) from its
-    linked PriceCharting page (when you save the link). Returns how many
-    grades had a price."""
-    rows = _grading_snapshot_rows(card_id, url, await pricecharting.get_grading_page(url))
-    db.insert_price_snapshots(rows)
-    return len(rows)
 
 
 def _new_grading_record() -> dict[str, Any]:
@@ -1386,37 +1070,9 @@ def get_status() -> dict[str, Any]:
     state = _read_state() or {}
     manual = state.get("manual")
 
-    scheduled_at = state.get("started_at")
-    manual_at = manual["started_at"] if manual else None
-
-    manual_is_latest = bool(
-        manual_at
-        and (
-            not scheduled_at
-            or datetime.fromisoformat(manual_at)
-            > datetime.fromisoformat(scheduled_at)
-        )
-    )
-
-    if manual_is_latest:
-        last_pull_at = manual_at
-        last_result = {
-            **manual["raw"],
-            "failed": manual["raw"]["failed"] + manual["graded"]["failed"],
-        }
-    elif scheduled_at:
-        last_pull_at = scheduled_at
-        last_result = {
-            key: state.get(key) for key in _new_raw_record()
-        }
-    else:
-        last_pull_at = None
-        last_result = None
-
     return {
-        "last_pull_at": last_pull_at,
-        "last_result": last_result,
-        "graded": state.get("graded"),
+        # Refresh Prices, which the scheduled GitHub Action also runs.
+        "last_pull_at": manual["started_at"] if manual else None,
         "manual": manual,
         "pricecharting": state.get("pricecharting"),
         "small_hits": state.get("small_hits"),
@@ -1426,7 +1082,7 @@ def get_status() -> dict[str, Any]:
         "manual_available_in": _manual_cooldown_remaining(),
         "quota": {
             "poketrace": poketrace.quota(),
-            "tcggo": tcggo.quota() if tcggo.is_configured() else None,
+            "pokemonpricetracker": pokemonpricetracker.remaining(),
         },
         "next_pull_at": next_slot(_now()).isoformat(),
     }

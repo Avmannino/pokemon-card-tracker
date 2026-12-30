@@ -21,7 +21,6 @@ from . import cardapi, cardsight, grading, sports_versions, state_store
 
 logger = logging.getLogger("sports")
 
-OWNED_GRADES = ("RAW", "PSA_7", "PSA_8", "PSA_9", "PSA_10")
 REFRESH_KEY = "sports_refresh"
 # The Refresh button can't run again sooner than this (each run is a call
 # per 100 cards). The daily scheduled refresh is never this close to one.

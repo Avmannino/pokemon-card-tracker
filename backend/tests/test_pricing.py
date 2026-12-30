@@ -1,6 +1,6 @@
 """Pricing pipeline: variant identity, raw/graded valuation, owned-grade
-trends, and API quota safety. No network or database access - every PokeTrace,
-TCGGO and Supabase call is faked.
+trends, and API quota safety. No network or database access - every PokeTrace
+and Supabase call is faked.
 
 Run from backend/:  python -m unittest discover -t . -s tests -v
 """
@@ -11,7 +11,7 @@ from unittest import mock
 
 import httpx
 
-from app.services import pokemonpricetracker, poketrace, price_sync, pricecharting, state_store, tcggo
+from app.services import pokemonpricetracker, poketrace, price_sync, pricecharting, state_store
 from app.services.portfolio import value_change
 from app.services.valuation import build_market_values, evaluate
 
@@ -104,7 +104,6 @@ class StateIsolated(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
         poketrace._quota = None
-        tcggo._quota = None
 
 
 class RawSourceExtraction(StateIsolated):
@@ -475,34 +474,25 @@ class OwnedGradeTrend(unittest.TestCase):
         self.assertFalse(result["has_history"])
 
 
-class GradedPullQuotaIsolation(unittest.IsolatedAsyncioTestCase):
-    """A graded-provider problem never affects raw prices."""
-
-    async def test_graded_quota_exhaustion_leaves_raw_intact(self):
+class ManualSync(unittest.IsolatedAsyncioTestCase):
+    async def test_refresh_prices_saves_raw_prices_and_its_record(self):
         state = FakeState()
         inserted = []
-        items = [{"id": "i1", "card_id": "c1", "ownership_grade": "PSA_10", "quantity": 1}]
+        items = [{"id": "i1", "card_id": "c1", "ownership_grade": "RAW", "quantity": 1}]
         cards = {"c1": card_row("c1", "holo", "Holofoil")}
 
         async def fake_batch(ids, reserve=2):
             return [remote_card("holo", "Holofoil", tcg=2.64)]
-
-        async def graded_exhausted(card):
-            raise tcggo.TcggoRateLimited("TCGGO daily quota nearly used up")
 
         patches = [
             mock.patch.object(state_store, "get", state.get),
             mock.patch.object(state_store, "set", state.set),
             mock.patch.object(price_sync.db, "get_collection_items", lambda: items),
             mock.patch.object(price_sync.db, "get_cards", lambda ids: {i: cards[i] for i in ids}),
-            mock.patch.object(price_sync.db, "get_card", lambda cid: cards[cid]),
             mock.patch.object(price_sync.db, "insert_price_snapshots", lambda rows: inserted.extend(rows)),
             mock.patch.object(price_sync.db, "refresh_saved_cards", lambda updates: None),
             mock.patch.object(price_sync.db, "get_price_snapshots_for_cards", lambda ids: {}),
             mock.patch.object(poketrace, "get_cards_by_tcgplayer_ids", fake_batch),
-            mock.patch.object(price_sync, "pull_card_graded_prices", graded_exhausted),
-            mock.patch.object(tcggo, "is_configured", lambda: True),
-            mock.patch.object(tcggo, "requests_remaining", lambda: None),
             # The post-sync cache rebuild reads the whole collection; not
             # what this test is about, and it would reach the real database.
             mock.patch.object(price_sync.cache, "rebuild", lambda: None),
@@ -516,79 +506,8 @@ class GradedPullQuotaIsolation(unittest.IsolatedAsyncioTestCase):
 
         manual = state.data["price_sync"]["manual"]
         self.assertEqual(manual["raw"]["succeeded"], 1)
+        self.assertIsNotNone(manual["finished_at"])
         self.assertEqual(len(inserted), 1)
-        self.assertIn("quota", manual["graded"]["stopped_early"])
-
-    async def test_variant_ambiguous_cards_skip_tcggo_without_a_request(self):
-        state = FakeState()
-        items = [{"id": "i1", "card_id": "c1", "ownership_grade": "PSA_9", "quantity": 1}]
-        cards = {"c1": card_row("c1", "rh", "Reverse_Holofoil")}
-        pulled = []
-
-        async def track(card):
-            pulled.append(card["id"])
-            return 1
-
-        siblings = {"c1": {"variants": [{"variant": "Holofoil"}, {"variant": "Reverse_Holofoil"}]}}
-        patches = [
-            mock.patch.object(state_store, "get", state.get),
-            mock.patch.object(state_store, "set", state.set),
-            mock.patch.object(price_sync.db, "get_collection_items", lambda: items),
-            mock.patch.object(price_sync.db, "get_card", lambda cid: cards[cid]),
-            mock.patch.object(price_sync.db, "get_price_snapshots_for_cards", lambda ids: {}),
-            mock.patch.object(price_sync, "pull_card_graded_prices", track),
-            mock.patch.object(tcggo, "requests_remaining", lambda: None),
-        ]
-        for patcher in patches:
-            patcher.start()
-            self.addCleanup(patcher.stop)
-
-        record = price_sync._new_graded_record()
-        await price_sync._pull_graded(record, siblings)
-
-        self.assertEqual(pulled, [])
-        self.assertEqual(record["skipped_variant_ambiguous"], 1)
-
-    async def test_only_unpriced_graded_cards_use_tcggo(self):
-        state = FakeState()
-        items = [
-            {"id": "i1", "card_id": "raw", "ownership_grade": "RAW", "quantity": 1},
-            {"id": "i2", "card_id": "mine", "ownership_grade": "PSA_10", "quantity": 1},
-            {"id": "i3", "card_id": "open", "ownership_grade": "PSA_9", "quantity": 1},
-        ]
-        cards = {cid: card_row(cid, cid, "Holofoil") for cid in ("raw", "mine", "open")}
-        snapshots = {
-            "mine": [snap(61.51, "manual", grade="PSA_10")],
-            # A manual price for a grade you don't own doesn't count.
-            "open": [snap(40.0, "manual", grade="PSA_10")],
-        }
-        pulled = []
-
-        async def track(card):
-            pulled.append(card["id"])
-            return 1
-
-        patches = [
-            mock.patch.object(state_store, "get", state.get),
-            mock.patch.object(state_store, "set", state.set),
-            mock.patch.object(price_sync.db, "get_collection_items", lambda: items),
-            mock.patch.object(price_sync.db, "get_card", lambda cid: cards[cid]),
-            mock.patch.object(
-                price_sync.db, "get_price_snapshots_for_cards",
-                lambda ids: {i: snapshots.get(i, []) for i in ids},
-            ),
-            mock.patch.object(price_sync, "pull_card_graded_prices", track),
-            mock.patch.object(tcggo, "requests_remaining", lambda: None),
-        ]
-        for patcher in patches:
-            patcher.start()
-            self.addCleanup(patcher.stop)
-
-        record = price_sync._new_graded_record()
-        await price_sync._pull_graded(record)
-
-        self.assertEqual(pulled, ["open"])
-        self.assertEqual(record["skipped_manual_price"], 1)
 
 
 class SmallHitsStayOutOfRegularSyncs(unittest.TestCase):
@@ -658,27 +577,7 @@ class SearchRanking(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(poketrace._split_query("hoothoot tg12"), (["hoothoot"], ["tg12"]))
 
 
-PRICE_GUIDE = """
-<div id="full-prices"><table>
-  <tr><td>Grade 8</td><td class="price js-price">$14.00</td></tr>
-  <tr><td>Grade 9</td><td class="price js-price">$19.50</td></tr>
-  <tr><td>Grade 9.5</td><td class="price js-price">$29.00</td></tr>
-  <tr><td>PSA 10</td><td class="price js-price">$1,189.63</td></tr>
-</table></div>
-"""
-
-
-class PriceChartingPages(unittest.TestCase):
-    def test_reads_each_grade_from_the_price_guide(self):
-        self.assertEqual(
-            pricecharting.parse_prices(PRICE_GUIDE),
-            {"PSA_8": 14.0, "PSA_9": 19.5, "PSA_10": 1189.63},
-        )
-
-    def test_no_sales_is_no_price(self):
-        html = PRICE_GUIDE.replace("$14.00", "-")
-        self.assertIsNone(pricecharting.parse_prices(html)["PSA_8"])
-
+class PriceChartingLinks(unittest.TestCase):
     def test_saved_url_is_reduced_to_the_card_page(self):
         self.assertEqual(
             pricecharting.page_url("https://www.pricecharting.com/game/pokemon-promo/rowlet-43?q=rowlet#x"),

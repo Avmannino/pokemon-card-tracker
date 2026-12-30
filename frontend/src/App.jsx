@@ -179,23 +179,12 @@ function syncSummary(status) {
     return `Sync stopped early: ${manual.error}`;
   }
 
-  const { raw, graded } = manual;
-  const parts = [`raw prices updated for ${raw.succeeded} of ${raw.attempted} cards`];
-
-  if (graded.attempted > 0) {
-    parts.push(`graded prices found for ${graded.with_data} of ${graded.attempted}`);
-  }
-
-  const problems = [raw, graded]
-    .map((part) => part.stopped_early)
-    .filter(Boolean);
-
-  const failed = raw.failed + graded.failed;
+  const { raw } = manual;
 
   return (
-    `Synced: ${parts.join("; ")}.` +
-    (failed ? ` ${failed} failed.` : "") +
-    (problems.length ? ` ${problems.join(" ")}` : "") +
+    `Synced: raw prices updated for ${raw.succeeded} of ${raw.attempted} cards.` +
+    (raw.failed ? ` ${raw.failed} failed.` : "") +
+    (raw.stopped_early ? ` ${raw.stopped_early}` : "") +
     movedText(manual.moved)
   );
 }
@@ -1126,7 +1115,7 @@ function App() {
     }
   }
 
-  // Your PSA prices re-read from their PriceCharting pages. Nothing else
+  // Your graded cards' PSA prices updated from recent sales. Nothing else
   // ever triggers this.
   async function handleGradedRefresh() {
     setSyncNotice(null);
@@ -1280,7 +1269,6 @@ function App() {
         psa_8: toNumberOrNull(psaForm.psa_8),
         psa_9: toNumberOrNull(psaForm.psa_9),
         psa_10: toNumberOrNull(psaForm.psa_10),
-        read_from_page: false,
       });
 
       setPsaForm(emptyPsaForm());

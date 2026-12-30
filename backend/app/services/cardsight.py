@@ -172,10 +172,6 @@ def version_of(title: str | None, own: str = "", parallel: str | None = None) ->
     return None
 
 
-def is_variant_sale(title: str | None, own: str = "") -> bool:
-    return version_of(title, own) is not None
-
-
 # "Ken Griffey Jr." is "Ken Griffey, Jr." in the catalog, so a search that
 # finds nothing is retried by surname without these.
 NAME_SUFFIXES = {"jr", "sr", "ii", "iii", "iv"}

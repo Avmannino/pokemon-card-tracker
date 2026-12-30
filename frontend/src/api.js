@@ -120,7 +120,6 @@ function gradingOpportunitiesPath(gradingCost) {
   return `/api/grading-opportunities${params}`;
 }
 
-// Grading checker: cards on PriceCharting matching `query`.
 // Grading checker: any card from the card search - owned or not - and its
 // grading outlook from recent PSA sales, without adding it.
 export function checkGradingCard(card, gradingCost = null) {
@@ -194,8 +193,8 @@ export function startSync() {
   });
 }
 
-// Re-reads your PSA prices from their PriceCharting pages in the background;
-// only ever started by the Refresh Graded Cards button.
+// Updates your graded cards' PSA prices from recent sales in the
+// background; only ever started by the Refresh Graded Cards button.
 export function startGradedRefresh() {
   return request("/api/refresh-graded", {
     method: "POST",

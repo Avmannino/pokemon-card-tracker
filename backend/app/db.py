@@ -125,35 +125,6 @@ def refresh_saved_cards(updates: list[tuple[dict[str, Any], dict[str, Any], dict
         ).execute()
 
 
-def set_pricecharting_link(card_id: str, url: str | None) -> None:
-    """A raw card's PriceCharting page (for Grading Opportunities), kept in
-    marketplace_urls; None removes it."""
-    card = get_card(card_id)
-    if not card:
-        return
-
-    urls = dict(card.get("marketplace_urls") or {})
-    if url:
-        urls["pricecharting_url"] = url
-    else:
-        urls.pop("pricecharting_url", None)
-
-    _client().table("cards").update({"marketplace_urls": urls}).eq("id", card_id).execute()
-
-
-def update_marketplace_urls(card_id: str, extra: dict[str, Any]) -> None:
-    """Merge `extra` into a card's marketplace_urls (used to remember the
-    TCGGO id so a sleeping/redeployed backend never has to look it up again)."""
-    card = get_card(card_id)
-    if not card:
-        return
-
-    merged = {**(card.get("marketplace_urls") or {}), **extra}
-    _client().table("cards").update({"marketplace_urls": merged}).eq(
-        "id", card_id
-    ).execute()
-
-
 # Columns added by supabase/migrations/2026-10-10_variant_identity.sql. Until
 # that's run, writing them fails; those writes are skipped (and reported)
 # rather than breaking the request they're part of.
@@ -209,10 +180,6 @@ def set_item_cert(item_id: str, cert_number: str | None) -> None:
     _client().table("collection_items").update(
         {"psa_cert_number": cert_number}
     ).eq("id", item_id).execute()
-
-
-def migration_applied() -> bool:
-    return not _missing_columns
 
 
 def add_collection_item(

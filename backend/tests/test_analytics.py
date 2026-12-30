@@ -8,7 +8,7 @@ from datetime import datetime, timedelta, timezone
 
 from unittest import mock
 
-from app.services import grading, price_sync, pricecharting
+from app.services import grading, price_sync
 from app.services.portfolio import (
     Lot,
     Performance,
@@ -21,6 +21,10 @@ from app.services.valuation import build_market_values
 
 
 T0 = datetime(2026, 1, 1, 12, tzinfo=timezone.utc)
+
+# Where Grading Opportunities' PriceCharting prices were saved, before it
+# started refusing automated requests (still in the database).
+PRICE_GUIDE_SOURCE = "PriceCharting price guide"
 
 
 def at(hours: float) -> datetime:
@@ -239,7 +243,7 @@ class GradingOpportunities(unittest.TestCase):
         link = "https://www.pricecharting.com/game/pokemon-evolving-skies/umbreon-vmax-215"
 
         def snapshot(page, population):
-            return {"grade": "PSA_10", "source": price_sync.PRICE_GUIDE_SOURCE, "value": 1.0,
+            return {"grade": "PSA_10", "source": PRICE_GUIDE_SOURCE, "value": 1.0,
                     "observed_at": at(0).isoformat(),
                     "metadata": {"page_url": page, "psa_population": population}}
 
@@ -328,7 +332,7 @@ class PriceChartingGradingPrices(unittest.TestCase):
 
     def snapshots(self):
         return [
-            {"grade": "PSA_10", "source": price_sync.PRICE_GUIDE_SOURCE, "value": 410.0,
+            {"grade": "PSA_10", "source": PRICE_GUIDE_SOURCE, "value": 410.0,
              "observed_at": at(1).isoformat(),
              "metadata": {"provider": "PriceCharting", "price_label": "PSA 10", "page_url": self.LINK}},
             {"grade": "PSA_10", "source": "eBay graded sold median (via TCGGO)", "value": 400.0,
@@ -507,7 +511,7 @@ class PsaOnlyGradedPrices(unittest.TestCase):
     def guide(self, grade, value, hours, provider="PriceCharting", label=None):
         return {
             "grade": grade, "value": value, "observed_at": at(hours).isoformat(),
-            "source": {"PriceCharting": price_sync.PRICE_GUIDE_SOURCE,
+            "source": {"PriceCharting": PRICE_GUIDE_SOURCE,
                        "The Card API": price_sync.GRADING_SALES_SOURCE,
                        "PokemonPriceTracker": price_sync.TRACKER_GUIDE_SOURCE}[provider],
             "metadata": {"provider": provider, "price_label": label or grade.replace("_", " ")},
@@ -558,28 +562,6 @@ class GradingChecker(unittest.TestCase):
                   "quantity": 1, "market_values": {}}]
         inputs = grading.inputs_from_collection(items, {}, {"c1": {"counts": [1] * 10}})
         self.assertEqual(inputs[0]["psa_population"], [1] * 10)
-
-    def test_a_page_without_a_population_report(self):
-        self.assertIsNone(pricecharting.parse_population("<div id='full-prices'></div>"))
-        self.assertIsNone(pricecharting.parse_population('VGPC.pop_data = {"cgc":[1,2]};'))
-
-    def test_search_results_keep_variants_apart(self):
-        def row(product, path, name, price):
-            return (
-                f'<tr id="product-{product}"><td class="title">'
-                f'<a href="https://www.pricecharting.com/game/{path}">{name}</a>'
-                f'<div class="console-in-title"><a href="/console/x">Pokemon Boundaries Crossed</a></div></td>'
-                f'<td class="price numeric used_price"><span class="js-price">{price}</span></td></tr>'
-            )
-
-        html = row(1, "pokemon-boundaries-crossed/squirtle-29", "Squirtle #29", "$2.99") + row(
-            2, "pokemon-boundaries-crossed/squirtle-reverse-holo-29", "Squirtle [Reverse Holo] #29", "$33.45"
-        )
-        results = pricecharting.parse_search_results(html)
-        self.assertEqual(
-            [(r["name"], r["raw_price"]) for r in results],
-            [("Squirtle #29", 2.99), ("Squirtle [Reverse Holo] #29", 33.45)],
-        )
 
 
 if __name__ == "__main__":

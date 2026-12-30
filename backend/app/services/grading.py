@@ -209,10 +209,12 @@ def evaluate(entry: dict[str, Any], grading_cost: float) -> dict[str, Any]:
         result["unavailable_reason"] = "Raw price is $0, so premiums can't be measured."
         return result
     if psa10 is None:
-        result["unavailable_reason"] = (
-            "Graded pricing unavailable. Add this card's PriceCharting link."
-            if not entry.get("pricecharting_url")
-            else ("Graded pricing unavailable. " + (entry["psa10"]["summary"] or "")).strip()
+        why = entry["psa10"].get("summary") or "No recent PSA 10 sales found yet."
+        result["unavailable_reason"] = f"Graded pricing unavailable. {why}" + (
+            # Your own raw cards are looked up in turn (price_sync._pull_tracker_batch).
+            " PSA prices are looked up daily, about 20 cards at a time."
+            if entry.get("collection_item_id")
+            else ""
         )
         return result
 

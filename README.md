@@ -370,19 +370,13 @@ What a sync does:
   matched to its exact saved PokeTrace id and variant. A different variant
   is never used in its place. A card held in several collection rows is
   looked up once.
-- **Graded** (PSA 8–10) prices come from TCGGO's eBay sold medians, only when
-  `RAPIDAPI_KEY` is set, and only for cards you own graded whose grade you
-  haven't priced yourself (raw cards and your own prices never need it).
-  TCGGO matches on the TCGPlayer product, so cards whose product has several
-  variants (e.g. Holo and Reverse Holo) are skipped without a request.
 - **Raw prices** cover up to 300 cards per sync (about 15 PokeTrace
   requests, since 20 cards fit in one).
-- **Quota safety:** both APIs report remaining requests in response headers,
-  and the app stores them. A sync stops when PokeTrace is down to 20
-  requests, leaving room for searches and new cards. Graded pulls stop
-  before TCGGO's daily quota would go into paid overage, keeping enough for
-  the scheduled syncs before the reset. A graded failure never affects raw
-  prices that were already saved.
+- **Quota safety:** PokeTrace reports its remaining requests in response
+  headers, and the app stores them. A sync stops when PokeTrace is down to
+  20 requests, leaving room for searches and new cards.
+- Graded cards' PSA prices are updated by **Refresh Graded Cards** (below),
+  never by a sync.
 
 What **Refresh Graded Cards** does: each card you own graded is looked up
 on [PokemonPriceTracker](https://www.pokemonpricetracker.com) first
@@ -423,9 +417,13 @@ Only the newest snapshot from each source counts. Then, per grade:
      flagged as low-confidence. The weighting is continuous, so a value
      never jumps just because two sources crossed a threshold.
    - Other conditions (LP, MP, ...) and other variants are never used.
-3. **Graded cards** without a manual entry use TCGGO's median only if it comes
-   from at least 3 sales and the card's product has a single variant.
-   Otherwise the value is left blank, with the reason.
+3. **Graded prices** without a manual entry (a raw card's PSA 9 / PSA 10, for
+   Grading Opportunities) come from recent PSA sales: PokemonPriceTracker
+   first, then The Card API (see Grading Opportunities). A PSA 8 or PSA 9 is
+   never priced from another grading company's 8s and 9s. Older stored TCGGO
+   prices count only when they come from at least 3 sales and the card's
+   product has a single variant. Otherwise the value is left blank, with the
+   reason.
 
 **Details** on a collection card shows how each value was reached: the
 method, confidence, each source's value, sale count and date, and whether it
@@ -531,35 +529,47 @@ run `supabase/migrations/2026-11-29_sports_sales_prices.sql` and add
 pokemon-card-tracker/
 ├── .gitignore
 ├── README.md
+├── .github/workflows/        # scheduled price syncs, Grading Opportunities, keep-alive
 ├── supabase/
-│   └── schema.sql
+│   ├── schema.sql
+│   └── migrations/
+├── scripts/slab_photos.py
 ├── backend/
 │   ├── .env.example
 │   ├── requirements.txt
-│   ├── app/
-│   │   ├── __init__.py
-│   │   ├── config.py
-│   │   ├── db.py
-│   │   ├── main.py
-│   │   ├── schemas.py
-│   │   └── services/
-│   │       ├── __init__.py
-│   │       ├── poketrace.py
-│   │       ├── state_store.py
-│   │       ├── tcggo.py
-│   │       ├── portfolio.py
-│   │       ├── price_sync.py
-│   │       └── valuation.py
+│   ├── tests/
+│   └── app/
+│       ├── main.py            # the API
+│       ├── sports_api.py      # the Sports section's API
+│       ├── cache.py           # built responses, kept until something changes
+│       ├── config.py
+│       ├── db.py
+│       ├── schemas.py
+│       └── services/
+│           ├── poketrace.py           # raw prices, card search, PSA populations
+│           ├── pokemonpricetracker.py # PSA prices from recent sales
+│           ├── graded_sales.py        # PSA prices from The Card API's sales
+│           ├── cardapi.py             # The Card API client
+│           ├── cardsight.py           # sports catalog and prices
+│           ├── sports.py
+│           ├── sports_versions.py
+│           ├── price_sync.py          # syncs and refreshes
+│           ├── valuation.py           # how a value is worked out
+│           ├── portfolio.py           # performance and the dashboard
+│           ├── grading.py             # Grading Opportunities
+│           ├── pricecharting.py       # matching old PriceCharting links
+│           └── state_store.py
 └── frontend/
     ├── .env.example
     ├── index.html
     ├── package.json
     ├── vite.config.js
     └── src/
-        ├── App.css
-        ├── App.jsx
+        ├── main.jsx
+        ├── App.jsx / App.css
+        ├── Dashboard.jsx, GradingOpportunities.jsx, SportsCards.jsx, ...
         ├── api.js
-        └── main.jsx
+        └── format.js
 ```
 
 ---

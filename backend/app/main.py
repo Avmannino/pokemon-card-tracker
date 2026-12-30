@@ -19,7 +19,6 @@ from .schemas import (
     AddCollectionRequest,
     GradedValuesRequest,
     GradingCheckRequest,
-    PriceChartingLinkRequest,
     QuantityRequest,
     VariantChangeRequest,
 )
@@ -29,7 +28,6 @@ from .services import (
     grading,
     poketrace,
     price_sync,
-    pricecharting,
     sports,
 )
 from .services.portfolio import build_dashboard, lot_price, value_changes
@@ -869,43 +867,6 @@ async def recent_graded_prices(card_id: str) -> dict[str, Any]:
     }
 
 
-@app.put("/api/cards/{card_id}/pricecharting-link")
-async def set_pricecharting_link(
-    card_id: str,
-    request: PriceChartingLinkRequest,
-) -> dict[str, Any]:
-    """Links a raw card to its PriceCharting page for Grading Opportunities
-    (or removes the link). Saving a link reads that one page right away, so
-    the card's PSA 9 / PSA 10 prices show without waiting for the next
-    refresh."""
-    card = db.get_card(card_id)
-    if not card:
-        raise HTTPException(status_code=404, detail="Card not found.")
-
-    url = None
-    if request.url and request.url.strip():
-        url = pricecharting.page_url(request.url)
-        if url is None:
-            raise HTTPException(
-                status_code=400,
-                detail="That isn't a PriceCharting card page (it should look like "
-                "https://www.pricecharting.com/game/...).",
-            )
-
-    db.set_pricecharting_link(card_id, url)
-
-    price_error = None
-    if url:
-        try:
-            if not await price_sync.pull_card_grading_prices(card_id, url):
-                price_error = "PriceCharting has no Grade 9 or PSA 10 price on that page."
-        except Exception as exc:
-            price_error = str(exc)
-            logger.exception("Reading the PriceCharting page for card %s failed", card_id)
-
-    return {"url": url, "price_error": price_error}
-
-
 @app.post("/api/refresh-grading-data", status_code=202)
 async def refresh_grading_data() -> dict[str, bool]:
     """Refreshes Grading Opportunities' PSA 9 / PSA 10 prices (a batch from
@@ -939,16 +900,13 @@ async def save_graded_values(
     card_id: str,
     request: GradedValuesRequest,
 ) -> dict[str, Any]:
-    """Saves your PSA values for a card: the ones you typed, or - with a
-    PriceCharting link and no values (or read_from_page) - the PSA 8, 9 and
-    10 prices read from that page now (one request). Either way they're
-    your prices, and Refresh Graded Cards keeps the grade you own updated
-    from the link."""
+    """Saves the PSA values you typed for a card (or filled in from recent
+    sales). They're your prices: refreshes never change them."""
     card = db.get_card(card_id)
     if not card:
         raise HTTPException(status_code=404, detail="Card not found.")
 
-    typed = {
+    values = {
         grade: value
         for grade, value in {
             "PSA_7": request.psa_7,
@@ -958,36 +916,8 @@ async def save_graded_values(
         }.items()
         if value is not None
     }
-    page = pricecharting.page_url(request.source_url)
-    read_page = request.read_from_page or (not typed and page is not None)
-
-    if read_page:
-        if page is None:
-            raise HTTPException(
-                status_code=400,
-                detail="Paste a PriceCharting card page to read the prices from it.",
-            )
-        try:
-            prices = await pricecharting.get_prices(page)
-        except Exception as exc:
-            raise HTTPException(
-                status_code=502, detail=f"Couldn't read the PriceCharting page: {exc}"
-            ) from exc
-
-        values = {grade: price for grade, price in prices.items() if price is not None}
-        if not values:
-            raise HTTPException(
-                status_code=400,
-                detail="PriceCharting has no Grade 8, Grade 9 or PSA 10 price on that page.",
-            )
-    else:
-        values = typed
-
     if not values:
-        raise HTTPException(
-            status_code=400,
-            detail="Enter at least one PSA value, or paste a PriceCharting card link to read them.",
-        )
+        raise HTTPException(status_code=400, detail="Enter at least one PSA value.")
 
     saved = [
         db.insert_price_snapshot(
@@ -996,18 +926,7 @@ async def save_graded_values(
             source=request.source,
             value=value,
             source_url=request.source_url,
-            metadata={
-                "entry_method": "manual",
-                **(
-                    {
-                        "read_from": "PriceCharting",
-                        "price_label": pricecharting.GRADE_LABELS[grade],
-                        "page_url": page,
-                    }
-                    if read_page
-                    else {}
-                ),
-            },
+            metadata={"entry_method": "manual"},
         )
         for grade, value in values.items()
     ]
@@ -1028,7 +947,6 @@ async def save_graded_values(
 
     return {
         "saved": len(saved),
-        "read_from_page": read_page,
         "values": values,
         "market_values": market_values,
     }

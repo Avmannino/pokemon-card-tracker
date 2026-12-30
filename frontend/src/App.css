@@ -1560,12 +1560,6 @@ h2 {
   line-height: 1.4;
 }
 
-.variant-label {
-  color: #68748a;
-
-  font-size: 0.72rem;
-}
-
 .search-market-value {
   display: flex;
 
@@ -3338,18 +3332,6 @@ a.manual-source-link:hover {
   .analytics-panel {
     padding: 16px;
   }
-}
-
-.grading-link-cell {
-  white-space: nowrap;
-}
-
-.grading-link-cell a {
-  margin-right: 8px;
-
-  color: #8fb0ff;
-
-  font-size: 0.78rem;
 }
 
 .grading-panel .status,

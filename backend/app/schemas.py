@@ -1,6 +1,6 @@
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, Field, HttpUrl, StringConstraints
+from pydantic import BaseModel, Field, StringConstraints
 
 
 Grade = Literal["RAW", "PSA_7", "PSA_8", "PSA_9", "PSA_10"]
@@ -46,11 +46,6 @@ class AddCollectionRequest(BaseModel):
 class QuantityRequest(BaseModel):
     # How many copies you hold now (remove the card to go to zero).
     quantity: int = Field(ge=1, le=999)
-
-
-class PriceChartingLinkRequest(BaseModel):
-    # A raw card's PriceCharting page; empty removes the link.
-    url: str | None = Field(default=None, max_length=500)
 
 
 class VariantChangeRequest(BaseModel):
@@ -153,6 +148,3 @@ class GradedValuesRequest(BaseModel):
     psa_8: float | None = Field(default=None, ge=0)
     psa_9: float | None = Field(default=None, ge=0)
     psa_10: float | None = Field(default=None, ge=0)
-    # Read the values from source_url's PriceCharting page instead (also
-    # done when no values are given and source_url is a PriceCharting page).
-    read_from_page: bool = False
