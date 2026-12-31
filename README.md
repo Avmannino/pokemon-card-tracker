@@ -455,7 +455,16 @@ moves added or took away the most dollars (price change x copies held).
 
 **Grading Opportunities** ranks the raw cards you own by what a PSA 10 and
 a PSA 9 would be worth over the raw card plus a grading cost ($30 by
-default; set `GRADING_COST` on the backend, or change it on the page). It
+default; set `GRADING_COST` on the backend, or change it on the page).
+Labels come from grading's **expected** net: each grade's chance from PSA's
+population report (a 10 counted at 80% of the gem rate, since people send
+in their best copies; an 8 or lower at the raw price) times its price,
+minus the raw price and grading. High Risk means an expected loss or about
+break-even (under a fifth of the grading cost), or a PSA 9 that gives back
+less than half of the raw price plus grading. Raw cards still missing a PSA
+9 or PSA 10 price get one from PokeInvest (`POKEINVEST_API_KEY`, free key,
+500 calls a month; up to 10 cards a day, Reverse Holo and 1st Edition cards
+skipped), shown with "Prices by PokeInvest" as its terms ask. It
 only uses stored prices for the same card and variant, and shows "Graded
 pricing unavailable" otherwise. Its PSA 9 / PSA 10 prices come from
 PokemonPriceTracker (as for Refresh Graded Cards), about 20 raw cards a day,
