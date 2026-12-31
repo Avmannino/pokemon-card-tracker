@@ -469,7 +469,12 @@ newer price replaces it. The gem rate comes from PSA's population report via
 PokeTrace (free on every plan, one request per card, each card at most once
 a week). The GitHub Action `.github/workflows/grading-data.yml` runs it all
 daily at 8:37 PM Eastern, just after the daily resets (PokemonPriceTracker
-at 00:00 UTC, PokeTrace at 7 PM Eastern). Small Hits are left out. A card
+at 00:00 UTC, PokeTrace at 7 PM Eastern). Small Hits are left out, except
+chase rarities (Illustration Rare, Special Illustration Rare, Ultra Rare,
+Hyper/Secret Rare, Art Rare, Special Art Rare and the like - the list is
+`CHASE_RARITIES` in `backend/app/services/grading.py`), which show with a
+**Small hit** tag; any small hit of those rarities is included
+automatically, now or when it's added later. A card
 with too few recent sales keeps its last price, and otherwise falls back to
 stored TCGGO prices. **Check any card** looks up any card the
 same way, from the card search. The score formula is in

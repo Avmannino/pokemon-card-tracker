@@ -64,6 +64,28 @@ SCORE_EXPLANATION = (
 )
 
 
+# Small hits (under $2 each) are left out - grading a common never pays -
+# except these rarities, whose PSA 10s can sell for far more than the raw
+# card. Exact names, so "Rare" alone never counts.
+CHASE_RARITIES = {
+    "illustration rare", "special illustration rare", "ultra rare", "hyper rare",
+    "mega hyper rare", "secret rare", "art rare", "special art rare", "super rare",
+    "character rare", "character super rare", "shiny rare", "shiny super rare",
+    "shiny ultra rare", "rainbow rare", "gold rare", "amazing rare",
+    "rare secret", "rare ultra", "rare rainbow", "rare shiny",
+}
+
+
+def worth_checking(item: dict[str, Any], card: dict[str, Any] | None) -> bool:
+    """A raw card Grading Opportunities looks at: any in the main collection,
+    and small hits of a chase rarity (CHASE_RARITIES)."""
+    if item.get("ownership_grade") != "RAW":
+        return False
+    if not item.get("small_hit"):
+        return True
+    return ((card or {}).get("rarity") or "").strip().lower() in CHASE_RARITIES
+
+
 def _clamp(value: float, low: float = 0.0, high: float = 1.0) -> float:
     return max(low, min(high, value))
 
@@ -127,11 +149,10 @@ def inputs_from_collection(
     by_card: dict[str, dict[str, Any]] = {}
 
     for item in items:
-        # Small hits are left out: at under $2, grading never pays.
-        if item.get("ownership_grade") != "RAW" or item.get("small_hit"):
+        card = item["card"]
+        if not worth_checking(item, card):
             continue
 
-        card = item["card"]
         quantity = int(item.get("quantity") or 1)
         if card["id"] in by_card:
             by_card[card["id"]]["quantity"] += quantity

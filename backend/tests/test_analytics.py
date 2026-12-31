@@ -353,10 +353,16 @@ class PriceChartingGradingPrices(unittest.TestCase):
             values = build_market_values(self.snapshots(), self.card(link))
             self.assertEqual(values["PSA_10"]["estimate"], 400.0)  # back to TCGGO
 
-    def test_small_hits_are_left_out(self):
-        items = [{"id": "a", "card": {"id": "c1", "name": "c1"}, "ownership_grade": "RAW",
-                  "quantity": 1, "small_hit": True, "market_values": {}}]
-        self.assertEqual(grading.inputs_from_collection(items), [])
+    def test_small_hits_are_left_out_unless_a_chase_rarity(self):
+        def small(card_id, rarity):
+            return {"id": card_id, "card": {"id": card_id, "name": card_id, "rarity": rarity},
+                    "ownership_grade": "RAW", "quantity": 1, "small_hit": True, "market_values": {}}
+
+        items = [small("common", "Common"), small("rare", "Rare"), small("none", None),
+                 small("ir", "Illustration Rare"), small("sar", "Special Art Rare")]
+        inputs = grading.inputs_from_collection(items)
+        self.assertEqual([entry["card"]["id"] for entry in inputs], ["ir", "sar"])
+        self.assertTrue(all(entry["small_hit"] for entry in inputs))
 
 
 class GradingDataRefresh(unittest.IsolatedAsyncioTestCase):
@@ -367,8 +373,12 @@ class GradingDataRefresh(unittest.IsolatedAsyncioTestCase):
             {"id": "i3", "card_id": "b", "ownership_grade": "RAW"},
             {"id": "i4", "card_id": "small", "ownership_grade": "RAW", "small_hit": True},
             {"id": "i5", "card_id": "graded", "ownership_grade": "PSA_10"},
+            {"id": "i6", "card_id": "ir", "ownership_grade": "RAW", "small_hit": True},
         ]
         cards = {card_id: {"id": card_id, "poketrace_id": f"pt-{card_id}"} for card_id in ("a", "b")}
+        # Small hits only count when they're a chase rarity.
+        cards["small"] = {"id": "small", "poketrace_id": "pt-small", "rarity": "Common"}
+        cards["ir"] = {"id": "ir", "poketrace_id": "pt-ir", "rarity": "Illustration Rare"}
         searched, inserted, saved = [], [], {}
         stored = {"b": {"counts": [1] * 10, "fetched_at": datetime.now(timezone.utc).isoformat()}}
 
@@ -396,15 +406,16 @@ class GradingDataRefresh(unittest.IsolatedAsyncioTestCase):
             await price_sync._pull_grading_data(record)
         saved = state[price_sync.POPULATION_KEY]
 
-        self.assertEqual(searched, ["a", "b"])
+        self.assertEqual(searched, ["a", "b", "ir"])
         # PSA 10 had one sale: not enough to price.
         self.assertEqual([(row["card_id"], row["grade"], row["value"]) for row in inserted],
-                         [("a", "PSA_9", 55.0), ("b", "PSA_9", 55.0)])
+                         [("a", "PSA_9", 55.0), ("b", "PSA_9", 55.0), ("ir", "PSA_9", 55.0)])
         self.assertTrue(all(row["source"] == price_sync.GRADING_SALES_SOURCE for row in inserted))
-        # b's population was read this week, so only a's is looked up.
+        # b's population was read this week, so only a's and ir's are looked up.
         self.assertEqual(saved["a"]["counts"][-1], 49)
         self.assertEqual(saved["b"], stored["b"])
-        self.assertEqual((record["updated"], record["populations"]), (2, 1))
+        self.assertNotIn("small", saved)
+        self.assertEqual((record["updated"], record["populations"]), (3, 2))
 
         values = build_market_values([{**inserted[0], "observed_at": at(0).isoformat()}])
         self.assertEqual((values["PSA_9"]["estimate"], values["PSA_9"]["method"]), (55.0, "recent_sales"))

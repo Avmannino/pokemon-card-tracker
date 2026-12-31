@@ -871,7 +871,8 @@ async def recent_graded_prices(card_id: str) -> dict[str, Any]:
 async def refresh_grading_data() -> dict[str, bool]:
     """Refreshes Grading Opportunities' PSA 9 / PSA 10 prices (a batch from
     PokemonPriceTracker, and The Card API's recent sales every few days)
-    and PSA populations (PokeTrace) for the raw cards (Small Hits left out),
+    and PSA populations (PokeTrace) for the raw cards (small hits only when
+    they're a chase rarity, grading.worth_checking),
     in the background. Run daily by .github/workflows/grading-data.yml;
     progress is reported by /api/refresh-status."""
     try:

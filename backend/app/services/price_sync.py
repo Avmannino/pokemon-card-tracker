@@ -7,7 +7,7 @@ from zoneinfo import ZoneInfo
 
 from .. import cache, db
 from ..config import settings
-from . import graded_sales, pokemonpricetracker, poketrace, state_store
+from . import graded_sales, grading, pokemonpricetracker, poketrace, state_store
 from .valuation import (
     build_market_values,
     is_auto_refreshed,
@@ -809,18 +809,24 @@ def grading_sales_rows(card_id: str, summary: dict[str, Any] | None) -> list[dic
 
 
 async def _pull_grading_data(record: dict[str, Any]) -> None:
-    """Grading Opportunities' prices for each raw card you own (Small Hits
-    left out - grading them doesn't pay), then its PSA population report
-    (refresh_populations):
+    """Grading Opportunities' prices for each raw card it looks at (grading.
+    worth_checking: the main collection's, and small hits of a chase rarity),
+    then its PSA population report (refresh_populations):
 
     - PokemonPriceTracker's PSA 9 and PSA 10, for up to TRACKER_BATCH_SIZE
       cards a run, those looked up longest ago first (_pull_tracker_batch);
     - every CARD_API_EVERY, recent PSA sales from The Card API, one search
       per card, for the cards PokemonPriceTracker hasn't priced lately."""
-    items = [item for item in db.get_collection_items() if not item.get("small_hit")]
-    card_ids = list(dict.fromkeys(item["card_id"] for item in items if item["ownership_grade"] == "RAW"))
-    graded_cards = len({item["card_id"] for item in items if item["ownership_grade"] != "RAW"})
-    cards = db.get_cards(card_ids)
+    items = db.get_collection_items()
+    raw = [item for item in items if item["ownership_grade"] == "RAW"]
+    graded_cards = len({
+        item["card_id"] for item in items
+        if item["ownership_grade"] != "RAW" and not item.get("small_hit")
+    })
+    cards = db.get_cards(list(dict.fromkeys(item["card_id"] for item in raw)))
+    card_ids = list(dict.fromkeys(
+        item["card_id"] for item in raw if grading.worth_checking(item, cards.get(item["card_id"]))
+    ))
     ordered = [cards[card_id] for card_id in card_ids if card_id in cards]
 
     state = state_store.get(TRACKER_STATE_KEY) or {}

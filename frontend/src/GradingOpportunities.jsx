@@ -187,6 +187,7 @@ function OpportunityTable({ rows, onZoom, visibleRows }) {
                       {row.quantity > 1 ? ` · ×${row.quantity}` : ""}
                     </span>
                     <LabelPill row={row} />
+                    {row.small_hit && <span className="variant-pill small-hit-pill">Small hit</span>}
                   </div>
                 </div>
               </td>
