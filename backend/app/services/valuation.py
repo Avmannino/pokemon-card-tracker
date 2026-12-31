@@ -141,6 +141,8 @@ def source_kind(row: dict[str, Any]) -> str:
         return "recent_sales_guide"
     if provider == "PokemonPriceTracker":
         return "tracker_guide"
+    if provider == "PokeInvest":
+        return "pokeinvest_guide"
     return "other"
 
 
@@ -391,13 +393,19 @@ def _evaluate_graded_sources(rows, grade, variant_ambiguous) -> dict[str, Any]:
     # is this exact card, unlike TCGGO's product-wide sales.
     guide_rows = [
         row for row in rows
-        if source_kind(row) in ("pricecharting_guide", "recent_sales_guide", "tracker_guide")
+        if source_kind(row) in (
+            "pricecharting_guide", "recent_sales_guide", "tracker_guide", "pokeinvest_guide"
+        )
     ]
     if guide_rows:
         row = _preferred_guide(guide_rows)
         kind = source_kind(row)
         value = _as_float(row.get("value"))
-        if kind == "tracker_guide":
+        if kind == "pokeinvest_guide":
+            label = f"PokeInvest {grade_label(grade)} (Prices by PokeInvest)"
+            summary = f"Median of {_meta(row).get('price_label') or 'recent sales'} (Prices by PokeInvest)."
+            method = "pokeinvest"
+        elif kind == "tracker_guide":
             label = f"PokemonPriceTracker {grade_label(grade)}"
             summary = f"{(_meta(row).get('price_label') or 'recent sales').capitalize()} (PokemonPriceTracker)."
             method = "tracker_recent_sales"

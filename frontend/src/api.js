@@ -137,6 +137,7 @@ export function checkGradingCard(card, gradingCost = null) {
       variant: card.variant,
       rarity: card.rarity,
       image_url: card.image_url,
+      tcgplayer_id: card.tcgplayer_id ? String(card.tcgplayer_id) : null,
       raw_value: card.raw_market_estimate ?? null,
     }),
   });

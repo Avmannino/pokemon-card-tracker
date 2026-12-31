@@ -71,6 +71,7 @@ class GradingCheckRequest(BaseModel):
     variant: str | None = Field(default=None, max_length=60)
     rarity: str | None = Field(default=None, max_length=100)
     image_url: str | None = Field(default=None, max_length=500)
+    tcgplayer_id: str | None = Field(default=None, max_length=40)
     raw_value: float | None = Field(default=None, ge=0)
 
 

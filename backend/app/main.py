@@ -26,6 +26,7 @@ from .services import (
     cardsight,
     graded_sales,
     grading,
+    pokeinvest,
     poketrace,
     price_sync,
     sports,
@@ -828,9 +829,23 @@ async def grading_checker_card(
     except poketrace.PokeTraceError as exc:
         population_note = f"No PSA population report today: {exc}"
 
+    # A grade with too few recent sales: PokeInvest's, when it can tell this
+    # printing apart (one call).
+    summary = found.get(card["id"])
+    fallback = None
+    if (
+        pokeinvest.configured()
+        and pokeinvest.can_look_up(card)
+        and any(graded_sales.priced(summary, grade) is None for grade in ("PSA_9", "PSA_10"))
+    ):
+        try:
+            fallback = await pokeinvest.look_up(card)
+        except pokeinvest.PokeInvestError:
+            logger.warning("PokeInvest lookup for the grading checker failed", exc_info=True)
+
     cost = settings.grading_cost if grading_cost is None else grading_cost
     return {
-        **grading.check_card(card, request.raw_value, found.get(card["id"]), population, cost),
+        **grading.check_card(card, request.raw_value, summary, population, cost, fallback),
         "population_note": population_note,
     }
 

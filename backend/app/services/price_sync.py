@@ -7,7 +7,7 @@ from zoneinfo import ZoneInfo
 
 from .. import cache, db
 from ..config import settings
-from . import graded_sales, grading, pokemonpricetracker, poketrace, state_store
+from . import graded_sales, grading, pokeinvest, pokemonpricetracker, poketrace, state_store
 from .valuation import (
     build_market_values,
     is_auto_refreshed,
@@ -765,6 +765,14 @@ CARD_API_EVERY = timedelta(days=3)
 # recently.
 TRACKER_FRESH = timedelta(days=7)
 
+# PokeInvest fills in raw cards still without a PSA 9 or PSA 10 price: up
+# to this many a run (about 300 of its 500 free calls a month), each card at
+# most once in POKEINVEST_FRESH. Kept in the TRACKER_STATE_KEY state as
+# "pokeinvest": {card id: when}.
+POKEINVEST_SOURCE = "PokeInvest price guide"
+POKEINVEST_PER_RUN = 10
+POKEINVEST_FRESH = timedelta(days=14)
+
 # Each card's PSA population report from PokeTrace, kept in app_state:
 # {card id: {"counts", "total", "gem_rate", "updated_at", "fetched_at"}}.
 POPULATION_KEY = "psa_population"
@@ -781,6 +789,11 @@ def _new_grading_record() -> dict[str, Any]:
         "tracker_stopped": None,
         # The Card API (when it ran this time).
         "card_api_ran": False,
+        # PokeInvest: cards looked up for a missing PSA 9 / PSA 10, how many
+        # it priced, and why it stopped, if it did.
+        "pokeinvest_checked": 0,
+        "pokeinvest_priced": 0,
+        "pokeinvest_note": None,
         "attempted": 0,
         "updated": 0,
         "failed": 0,
@@ -838,6 +851,8 @@ async def _pull_grading_data(record: dict[str, Any]) -> None:
         last = state.get("card_api_at")
         if not last or _now() - datetime.fromisoformat(last) >= CARD_API_EVERY:
             await _pull_card_api_grading(ordered, state, rows, record)
+
+        await _pull_pokeinvest_gaps(ordered, state, rows, record)
     finally:
         # Saved together at the end (or wherever it stopped).
         db.insert_price_snapshots(rows)
@@ -889,6 +904,82 @@ async def _pull_tracker_batch(
         record["tracker_checked"] += 1
         record["tracker_priced"] += bool(priced)
         _progress["done"] = index + 1
+
+
+def pokeinvest_rows(card_id: str, prices: dict[str, Any]) -> list[dict[str, Any]]:
+    rows = []
+    for grade in GRADING_GRADES:
+        price = prices.get(grade)
+        if price is None:
+            continue
+        window = f" over {price['window_days']} days" if price.get("window_days") else ""
+        rows.append({
+            "card_id": card_id,
+            "grade": grade,
+            "source": POKEINVEST_SOURCE,
+            "value": price["value"],
+            "source_url": prices.get("page_url"),
+            "metadata": {
+                "provider": "PokeInvest",
+                "price_label": f"{price['sales']} {grade.replace('_', ' ')} sales{window}",
+                "sale_count": price["sales"],
+                "window_days": price.get("window_days"),
+                "last_sale": price.get("last_sale"),
+                "page_url": prices.get("page_url"),
+            },
+        })
+    return rows
+
+
+async def _pull_pokeinvest_gaps(
+    cards: list[dict[str, Any]],
+    state: dict[str, Any],
+    rows: list[dict[str, Any]],
+    record: dict[str, Any],
+) -> None:
+    """PokeInvest's PSA 9 / PSA 10 for raw cards still without one of them
+    after the other sources (stored prices and this run's `rows`), up to
+    POKEINVEST_PER_RUN, those never or longest ago looked up first."""
+    if not pokeinvest.configured():
+        return
+
+    now = _now()
+    asked = state.setdefault("pokeinvest", {})
+    history = db.get_price_snapshots_for_cards([card["id"] for card in cards])
+    fresh = {}
+    for row in rows:
+        fresh.setdefault(row["card_id"], []).append({**row, "observed_at": now.isoformat()})
+
+    def missing(card):
+        newest_first = fresh.get(card["id"], []) + list(reversed(history.get(card["id"], [])))
+        values = build_market_values(newest_first, card)
+        return any(values.get(grade, {}).get("estimate") is None for grade in GRADING_GRADES)
+
+    def recently_asked(card):
+        at = asked.get(card["id"])
+        return bool(at) and now - datetime.fromisoformat(at) < POKEINVEST_FRESH
+
+    due = [
+        card for card in cards
+        if pokeinvest.can_look_up(card) and not recently_asked(card) and missing(card)
+    ]
+    due.sort(key=lambda card: asked.get(card["id"]) or "")
+
+    for card in due[:POKEINVEST_PER_RUN]:
+        try:
+            prices = await pokeinvest.look_up(card)
+        except pokeinvest.OutOfCalls as exc:
+            record["pokeinvest_note"] = str(exc)
+            return
+        except pokeinvest.PokeInvestError as exc:
+            record["pokeinvest_note"] = str(exc)
+            return
+
+        asked[card["id"]] = now.isoformat()
+        record["pokeinvest_checked"] += 1
+        found = pokeinvest_rows(card["id"], prices)
+        rows.extend(found)
+        record["pokeinvest_priced"] += bool(found)
 
 
 async def _pull_card_api_grading(

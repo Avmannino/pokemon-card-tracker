@@ -49,19 +49,60 @@ DATA_FULL_AT_SALES = 5
 GEM_RATE_FULL_AT = 0.5
 MIN_GRADED = 20
 
+# Expected value: what grading is worth on average, from PSA's population
+# report - the chance of a 10 times the PSA 10 price, plus the chance of a 9
+# times the PSA 9 price, plus the rest (an 8 or lower) at the raw price,
+# minus the raw price and grading. The copies people send in are usually
+# their best, so a 10 is counted at this share of the reported gem rate
+# (the rest goes to 8 or lower).
+GEM_RATE_DISCOUNT = 0.8
+# High Risk however good the odds when a PSA 9 gives back less than this
+# share of the raw price plus grading.
+MIN_PSA9_RETURN = 0.5
+# ... or when grading is expected to net less than this share of the
+# grading cost ($6 at $30): about break-even isn't worth the risk.
+MIN_EXPECTED_SHARE = 0.2
+
 SCORE_EXPLANATION = (
     "Score out of 100: up to 60 for PSA 10 net upside (full at +$150 after "
     "grading), scaled by the card's gem rate - the share of PSA-graded "
     "copies that got a 10, from PSA's population report - "
     "with full credit at 50% or more; up to 30 for how much of the raw value "
     "plus grading cost a PSA 9 gives back; and up to 10 for how many sales "
-    "the graded prices come from. Labels: Not Worth Grading when even a PSA "
-    "10 doesn't cover the raw value plus grading; High Risk when a PSA 9 "
-    "would lose money (or its price is unknown); otherwise Excellent (75+), "
-    "Strong (55+) or Moderate. Market opportunity only - actual grade "
-    "depends on card condition, and the copies people send in are usually "
-    "their best."
+    "the graded prices come from. Expected: what grading nets on average - "
+    "each grade's chance from PSA's population report (a 10 counted at 80% "
+    "of the gem rate, since people send in their best copies; an 8 or lower "
+    "at the raw price) times its price, minus the raw price and grading. "
+    "Labels: Not Worth Grading when even a PSA 10 doesn't cover the raw value "
+    "plus grading; High Risk when grading is expected to lose money or about "
+    "break even (net less than a fifth of the grading cost), or a PSA 9 would "
+    "give back less than half of the raw price plus grading; Not "
+    "Enough Data when there's no population report and no PSA 9 price; "
+    "otherwise Excellent (75+), Strong (55+) or Moderate. Without a "
+    "population report a card is High Risk when a PSA 9 would lose money. "
+    "Market opportunity only - actual grade depends on card condition."
 )
+
+
+def expected_outcome(
+    raw: float, psa9: float | None, psa10: float, population: list[int] | None, grading_cost: float
+) -> dict[str, Any] | None:
+    """Grading's expected net (see GEM_RATE_DISCOUNT) and the chances it's
+    worked out from; None without a population report of MIN_GRADED copies.
+    An unknown PSA 9 price counts as the raw price."""
+    graded = sum(population) if population else 0
+    if graded < MIN_GRADED:
+        return None
+
+    ten = population[9] / graded * GEM_RATE_DISCOUNT
+    nine = population[8] / graded
+    lower = max(0.0, 1 - ten - nine)
+    expected = ten * psa10 + nine * (psa9 if psa9 is not None else raw) + lower * raw
+    return {
+        "net": round(expected - raw - grading_cost, 2),
+        "psa10_chance": round(ten * 100, 1),
+        "psa9_chance": round(nine * 100, 1),
+    }
 
 
 # Small hits (under $2 each) are left out - grading a common never pays -
@@ -220,6 +261,12 @@ def evaluate(entry: dict[str, Any], grading_cost: float) -> dict[str, Any]:
         "score": None,
         "label": None,
         "risk_note": None,
+        "expected_net": None,
+        "psa10_chance": None,
+        "psa9_chance": None,
+        "credits": sorted({
+            "PokeInvest" for part in ("psa9", "psa10") if entry[part].get("method") == "pokeinvest"
+        }),
         "score_parts": [],
     }
 
@@ -269,24 +316,54 @@ def evaluate(entry: dict[str, Any], grading_cost: float) -> dict[str, Any]:
     )
     score = round(upside + safety + data)
 
+    by_score = (
+        "Excellent Opportunity" if score >= 75
+        else "Strong Opportunity" if score >= 55
+        else "Moderate Opportunity"
+    )
+    outcome = expected_outcome(raw, psa9, psa10, population, grading_cost)
+    psa9_return = psa9 / (raw + grading_cost) if psa9 is not None else None
+
     if psa10_net <= 0:
         label = "Not Worth Grading"
         risk_note = "Even a PSA 10 wouldn't cover the raw value plus grading."
+    elif outcome is not None:
+        odds = (
+            f"{outcome['psa10_chance']:.0f}% chance of a 10 and {outcome['psa9_chance']:.0f}% of a 9"
+        )
+        expected = f"{'+' if outcome['net'] >= 0 else '-'}${abs(outcome['net']):,.2f}"
+        if outcome["net"] < 0:
+            label = "High Risk"
+            risk_note = f"Expected to lose money: with a {odds}, grading nets {expected} on average."
+        elif outcome["net"] < grading_cost * MIN_EXPECTED_SHARE:
+            label = "High Risk"
+            risk_note = f"Expected to about break even: with a {odds}, grading nets {expected} on average."
+        elif psa9_return is not None and psa9_return < MIN_PSA9_RETURN:
+            label = "High Risk"
+            risk_note = (
+                f"A PSA 9 would give back only {psa9_return:.0%} of the raw price plus grading, "
+                f"though with a {odds} grading nets {expected} on average."
+            )
+        else:
+            label = by_score
+            if psa9_net is None:
+                downside = "PSA 9 price unknown (counted at the raw price)"
+            elif psa9_net < 0:
+                downside = f"A PSA 9 would lose ${-psa9_net:,.2f}"
+            else:
+                downside = "A PSA 9 still covers the raw value and grading cost"
+            risk_note = f"{downside}; with a {odds}, grading nets {expected} on average."
     elif psa9_net is None:
-        label = "High Risk"
-        risk_note = "PSA 9 price unknown, so the downside can't be checked."
+        label = "Not Enough Data"
+        risk_note = "No PSA population report or PSA 9 price yet, so the downside can't be checked."
     elif psa9_net < 0:
         label = "High Risk"
         risk_note = (
-            f"A PSA 9 would lose ${-psa9_net:,.2f} after grading"
-            + (" - high upside, but PSA 10 dependent." if psa10_net >= 100 else " - PSA 10 dependent.")
+            f"A PSA 9 would lose ${-psa9_net:,.2f} after grading, and without a population "
+            "report the chance of a 10 is unknown."
         )
     else:
-        label = (
-            "Excellent Opportunity" if score >= 75
-            else "Strong Opportunity" if score >= 55
-            else "Moderate Opportunity"
-        )
+        label = by_score
         risk_note = "A PSA 9 still covers the raw value and grading cost."
 
     result.update(
@@ -302,6 +379,9 @@ def evaluate(entry: dict[str, Any], grading_cost: float) -> dict[str, Any]:
             "score": score,
             "label": label,
             "risk_note": risk_note,
+            "expected_net": outcome["net"] if outcome else None,
+            "psa10_chance": outcome["psa10_chance"] if outcome else None,
+            "psa9_chance": outcome["psa9_chance"] if outcome else None,
             "score_parts": [
                 {
                     "name": "PSA 10 upside",
@@ -344,6 +424,7 @@ def check_card(
     sales: dict[str, Any] | None,
     population: dict[str, Any] | None,
     grading_cost: float,
+    fallback: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """The grading outlook of any card, owned or not: its raw price (from the
     card search), its PSA 9 / PSA 10 prices from recent sales
@@ -353,6 +434,17 @@ def check_card(
 
     def grade(key):
         price = graded_sales.priced(sales, key)
+        if price is None and (fallback or {}).get(key):
+            # PokeInvest (pokeinvest.prices_from), for a grade with too few
+            # recent sales here.
+            found = fallback[key]
+            return {
+                "value": found["value"],
+                "method": "pokeinvest",
+                "summary": f"Median of {found['sales']} sales (Prices by PokeInvest).",
+                "as_of": found.get("last_sale"),
+                "sales": found["sales"],
+            }
         return {
             "value": price["value"] if price else None,
             "method": "recent_sales",

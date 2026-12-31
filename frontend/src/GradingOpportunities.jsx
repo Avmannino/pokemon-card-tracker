@@ -54,10 +54,28 @@ const LABEL_TONES = {
   "Moderate Opportunity": "moderate",
   "High Risk": "risky",
   "Not Worth Grading": "skip",
+  "Not Enough Data": "unavailable",
 };
+
+// The chances behind the expected net, for its sub-line.
+function odds(row) {
+  return row.psa10_chance !== null && row.psa10_chance !== undefined
+    ? `${row.psa10_chance.toFixed(0)}% chance of a 10`
+    : null;
+}
+
+// PokeInvest asks for "Prices by PokeInvest" wherever its prices appear.
+function PokeInvestCredit() {
+  return (
+    <a href="https://www.pokeinvest.io" target="_blank" rel="noreferrer">
+      Prices by PokeInvest
+    </a>
+  );
+}
 
 const SORTS = {
   score: { label: "Opportunity score", value: (row) => row.score },
+  expected_net: { label: "Expected net", value: (row) => row.expected_net },
   psa10_value: { label: "PSA 10 value", value: (row) => row.psa10_value },
   raw_value: { label: "Raw value", value: (row) => row.raw_value },
   psa10_multiple: { label: "PSA 10 multiple", value: (row) => row.psa10_multiple },
@@ -164,6 +182,9 @@ function OpportunityTable({ rows, onZoom, visibleRows }) {
             <th title="Share of PSA-graded copies that got a PSA 10 (PSA population report, via PokeTrace)">
               Gem rate
             </th>
+            <th title="What grading nets on average, from each grade's chance in PSA's population report">
+              Expected
+            </th>
             <th>Score</th>
           </tr>
         </thead>
@@ -218,12 +239,16 @@ function OpportunityTable({ rows, onZoom, visibleRows }) {
                     {gemRate(row.gem_rate)}
                     {gradedCount(row) && <span className="grading-sub">{gradedCount(row)}</span>}
                   </td>
+                  <td data-label="Expected" className={tone(row.expected_net)}>
+                    {signedMoney(row.expected_net)}
+                    {odds(row) && <span className="grading-sub">{odds(row)}</span>}
+                  </td>
                   <td data-label="Score">
                     <strong>{row.score}</strong>
                   </td>
                 </>
               ) : (
-                <td colSpan={7} className="grading-unavailable cell-wide">
+                <td colSpan={8} className="grading-unavailable cell-wide">
                   {row.unavailable_reason}
                 </td>
               )}
@@ -375,6 +400,7 @@ function GradingChecker({ gradingCost }) {
                     ["PSA 10 net", signedMoney(result.psa10_net), null, tone(result.psa10_net)],
                     ["PSA 9 net", signedMoney(result.psa9_net), null, tone(result.psa9_net)],
                     ["Gem rate", gemRate(result.gem_rate), gradedCount(result)],
+                    ["Expected", signedMoney(result.expected_net), odds(result), tone(result.expected_net)],
                     ["Grading cost", money(result.grading_cost), null],
                   ].map(([label, value, sub, valueTone]) => (
                     <div key={label}>
@@ -400,6 +426,12 @@ function GradingChecker({ gradingCost }) {
             )}
 
             {result.population_note && <p className="grading-outcomes-note">{result.population_note}</p>}
+
+            {result.credits?.includes("PokeInvest") && (
+              <p className="grading-outcomes-note">
+                Some PSA prices: <PokeInvestCredit />.
+              </p>
+            )}
 
             <p className="grading-outcomes-note">
               PSA prices are the median of recent eBay sales (last 30 days). Market opportunity
@@ -582,6 +614,11 @@ function GradingOpportunities({ refreshKey, onZoom }) {
 
       <p className="analytics-note">
         Market opportunity only. Actual grade depends on card condition.
+        {rows.some((row) => row.credits?.includes("PokeInvest")) && (
+          <>
+            {" "}Some PSA prices: <PokeInvestCredit />.
+          </>
+        )}
       </p>
 
       {showAll && report && (
@@ -671,7 +708,14 @@ function GradingOpportunities({ refreshKey, onZoom }) {
               <OpportunityTable rows={visible} onZoom={onZoom} />
             )}
 
-            <p className="analytics-note">{report.score_explanation}</p>
+            <p className="analytics-note">
+              {report.score_explanation}
+              {rows.some((row) => row.credits?.includes("PokeInvest")) && (
+                <>
+                  {" "}Some PSA prices: <PokeInvestCredit />.
+                </>
+              )}
+            </p>
           </div>
         </div>
       )}

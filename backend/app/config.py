@@ -33,6 +33,9 @@ class Settings:
         # Optional: PSA prices for your graded Pokémon cards from
         # PokemonPriceTracker, ahead of The Card API.
         self.pokemonpricetracker_api_key = os.getenv("POKEMONPRICETRACKER_API_KEY", "").strip()
+        # Optional: PSA 9 / PSA 10 prices from PokeInvest for raw cards the
+        # other sources have none for (free key, 500 calls a month).
+        self.pokeinvest_api_key = os.getenv("POKEINVEST_API_KEY", "").strip()
         # Default grading cost per card for Grading Opportunities (the page
         # can use its own).
         try:

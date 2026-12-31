@@ -159,8 +159,9 @@ class GradingOpportunities(unittest.TestCase):
         self.assertEqual(result["psa9_net"], -20)
         self.assertEqual(result["psa10_premium"], 140)
         self.assertEqual(result["psa10_premium_pct"], 1400.0)
+        # No population report: a PSA 9 that loses money is High Risk.
         self.assertEqual(result["label"], "High Risk")
-        self.assertIn("PSA 10 dependent", result["risk_note"])
+        self.assertIn("chance of a 10 is unknown", result["risk_note"])
 
     def test_psa9_that_covers_costs_is_a_safer_candidate(self):
         result = grading.evaluate(entry(raw=25, psa9=75, psa10=180), grading_cost=30)
@@ -182,10 +183,45 @@ class GradingOpportunities(unittest.TestCase):
         result = grading.evaluate(entry(raw=0, psa9=20, psa10=150), grading_cost=30)
         self.assertFalse(result["available"])
 
-    def test_unknown_psa9_is_high_risk(self):
+    def test_unknown_psa9_without_a_population_is_not_enough_data(self):
         result = grading.evaluate(entry(raw=10, psa9=None, psa10=150), grading_cost=30)
-        self.assertEqual(result["label"], "High Risk")
+        self.assertEqual(result["label"], "Not Enough Data")
         self.assertIsNone(result["psa9_net"])
+
+    def test_good_odds_outweigh_a_small_psa9_loss(self):
+        # Radiant Jirachi: a PSA 9 loses $3.51, but 57% of copies get a 10.
+        population = [0, 0, 0, 0, 1, 2, 5, 40, 382, 567]
+        result = grading.evaluate(
+            {**entry(raw=2.31, psa9=28.8, psa10=150.34), "psa_population": population}, grading_cost=30
+        )
+        self.assertEqual(result["psa9_net"], -3.51)
+        # 45.5% x 150.34 + 38.3% x 28.80 + 16.2% x 2.31 - 2.31 - 30 (a 10 at 80% of 567/997).
+        self.assertEqual((result["psa10_chance"], result["psa9_chance"]), (45.5, 38.3))
+        self.assertEqual(result["expected_net"], 47.5)
+        self.assertNotEqual(result["label"], "High Risk")
+        self.assertIn("PSA 9 would lose $3.51", result["risk_note"])
+
+    def test_expected_loss_or_a_bad_psa9_is_high_risk(self):
+        # Rarely gets a 10: grading loses money on average.
+        rare_gem = {**entry(raw=20, psa9=40, psa10=200), "psa_population": [0] * 7 + [60, 35, 5]}
+        result = grading.evaluate(rare_gem, grading_cost=30)
+        self.assertLess(result["expected_net"], 0)
+        self.assertEqual(result["label"], "High Risk")
+        self.assertIn("Expected to lose money", result["risk_note"])
+
+        # Expected to net a little, but not enough to be worth the risk.
+        thin = {**entry(raw=5, psa9=20, psa10=118), "psa_population": [0] * 7 + [30, 40, 30]}
+        result = grading.evaluate(thin, grading_cost=30)
+        self.assertTrue(0 < result["expected_net"] < 6)
+        self.assertEqual(result["label"], "High Risk")
+        self.assertIn("about break even", result["risk_note"])
+
+        # Good odds, but a PSA 9 gives back under half of raw + grading.
+        bad_nine = {**entry(raw=40, psa9=30, psa10=900), "psa_population": [0] * 8 + [50, 50]}
+        result = grading.evaluate(bad_nine, grading_cost=30)
+        self.assertGreater(result["expected_net"], 0)
+        self.assertEqual(result["label"], "High Risk")
+        self.assertIn("only 43%", result["risk_note"])
 
     def test_variant_mismatch_never_borrows_another_variants_price(self):
         # TCGGO's PSA 10 sales for a product shared by Holo and Reverse Holo.
